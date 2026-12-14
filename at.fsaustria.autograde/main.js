@@ -7,6 +7,7 @@ const fs = require('fs');
 const path = require('path');
 const R = require('./lib/resolve');
 const service = require('./lib/service');
+const updater = require('./lib/updater');
 
 const PLUGIN_ID = 'at.fsaustria.autograde';
 const PLUGIN_DIR = __dirname;
@@ -116,6 +117,18 @@ function registerIpc() {
   handle('checkProject', () => service.checkProject());
   handle('fixProject', () => service.fixProject());
   handle('dumpCurrentClip', () => service.dumpCurrentClip());
+  handle('testSliders', () => service.testSliders());
+  handle('checkUpdate', () => {
+    const s = service.getSettings();
+    return updater.check(PLUGIN_DIR, s.updateRepo, s.updateBranch);
+  }, { serial: false });
+  handle('installUpdate', (commit) => {
+    const s = service.getSettings();
+    return updater.install(PLUGIN_DIR, s.updateRepo, s.updateBranch, commit, (text) => {
+      if (win && !win.isDestroyed()) win.webContents.send('ag:progress', { phase: 'update', done: 0, total: 0, text });
+    });
+  });
+  handle('reloadPanel', () => { if (win && !win.isDestroyed()) win.webContents.reloadIgnoringCache(); return true; }, { serial: false });
   handle('getSettings', () => service.getSettings(), { serial: false });
   handle('saveSettings', (patch) => service.saveSettings(patch), { serial: false });
   handle('cancel', () => service.cancel(), { serial: false });

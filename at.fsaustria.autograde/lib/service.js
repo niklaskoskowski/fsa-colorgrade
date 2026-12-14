@@ -16,9 +16,11 @@ const { computeCorrections, assessClip, highlightCube, highlightFileName, IDENTI
 const { ANALYSIS_VERSION } = require('./analyze');
 const Looks = require('./looks');
 const CST = require('./cst');
+const DRX = require('./drx');
 
 const PROXY_DIR = path.join(store.ROOT, 'proxy');
 const STILL_DIR = path.join(store.ROOT, 'noise_stills');
+const GRADE_DIR = path.join(store.ROOT, 'grades');
 const TEMPLATE_DIR = path.join(store.ROOT, 'templates');
 const BUNDLED_TEMPLATES = path.join(__dirname, '..', 'templates');
 const RESTORE_FILE = path.join(store.ROOT, 'restore_post_clip.json');
@@ -80,7 +82,10 @@ function flagsOf(st, settings, valid = true) {
     }
   }
   if (st.nrApplied) flags.push({ code: 'nrApplied', level: 'info', text: 'NR-Vorlage gesetzt (Temporal NR)' });
-  if (st.corr && st.corr.highlights) flags.push({ code: 'highlights', level: 'info', text: `Highlights −${Math.round(st.corr.highlights.amount * 100)} %` });
+  if (st.corr && st.corr.highlights) {
+    const h = st.corr.highlights;
+    flags.push({ code: 'highlights', level: 'info', text: h.via === 'regler' ? `Highlights ${h.slider}` : `Highlights −${Math.round(h.amount * 100)} % (LUT)` });
+  }
   return flags;
 }
 
@@ -272,6 +277,93 @@ async function restorePending(project) {
   return true;
 }
 
+// ---------- Regler über den Grade (DRX) ----------
+
+const sliderModeOn = (settings) => settings.sliderMode !== 'off' && DRX.hasZstd;
+
+/** Mitte des längsten sichtbaren Bereichs (Timeline-Frame). */
+const midFrame = (t) => { const [a, b] = [...t.visible].sort((x, y) => (y[1] - y[0]) - (x[1] - x[0]))[0]; return Math.floor((a + b) / 2); };
+
+/**
+ * Grade eines Clips als .drx exportieren (Gallery-Still, danach wieder gelöscht).
+ * moveTo: Timeline-Frame für den Playhead; null = aktueller Clip unter dem Playhead.
+ */
+async function exportClipGrade(c, item, moveTo, fps, tag) {
+  const gallery = await R.tryCall(c.project, 'GetGallery');
+  const album = gallery && (await R.tryCall(gallery, 'GetCurrentStillAlbum'));
+  if (!album) throw new Error('Kein Gallery-Album verfügbar.');
+  if (moveTo != null && !(await R.tryCall(c.timeline, 'SetCurrentTimecode', frameToTc(moveTo, fps)))) throw new Error('Playhead ließ sich nicht setzen.');
+  const cur = await R.tryCall(c.timeline, 'GetCurrentVideoItem');
+  const want = await R.tryCall(item, 'GetUniqueId');
+  if (cur && want && (await R.tryCall(cur, 'GetUniqueId')) !== want) throw new Error('Unter dem Playhead liegt ein anderer Clip.');
+  const still = await R.tryCall(c.timeline, 'GrabStill');
+  if (!still) throw new Error('Still konnte nicht erstellt werden.');
+  store.ensureDir(GRADE_DIR);
+  const known = new Set(fs.readdirSync(GRADE_DIR));
+  try {
+    await R.tryCall(album, 'ExportStills', [still], GRADE_DIR, `ag_${tag}`, 'drx');
+  } finally {
+    await R.tryCall(album, 'DeleteStills', [still]);
+  }
+  const fresh = fs.readdirSync(GRADE_DIR).filter((f) => !known.has(f));
+  const drx = fresh.find((f) => /\.drx$/i.test(f));
+  for (const f of fresh) if (f !== drx) { try { fs.unlinkSync(path.join(GRADE_DIR, f)); } catch (_) { /* egal */ } }
+  if (!drx) throw new Error('Grade-Export (.drx) fehlgeschlagen.');
+  return path.join(GRADE_DIR, drx);
+}
+
+/** Tools, deren Daten nicht im Grade stecken (Rundreise würde sie verlieren). */
+async function unsafeTools(graph, count) {
+  const bad = [];
+  for (let i = 1; i <= count; i++) {
+    for (const tool of R.toArray(await R.tryCall(graph, 'GetToolsInNode', i))) {
+      if (/magic\s*mask|object\s*mask|depth\s*map|relight/i.test(String(tool))) bad.push(String(tool));
+    }
+  }
+  return bad;
+}
+
+/**
+ * Regler in den eigenen Nodes setzen: Grade exportieren → nur diese Nodes ändern → zurückschreiben.
+ * @returns {{ ok: boolean, reason?: string, changed?: boolean }}
+ */
+async function patchClipGrade(c, t, edits, fps) {
+  if (!DRX.hasZstd) return { ok: false, reason: 'Electron ohne zstd' };
+  const graph = t.nodes && t.nodes.graph;
+  if (!graph || !R.has(graph, 'ApplyGradeFromDRX')) return { ok: false, reason: 'ApplyGradeFromDRX fehlt' };
+  const bad = await unsafeTools(graph, t.nodes.count);
+  if (bad.length) return { ok: false, reason: `${[...new Set(bad)].join(', ')} im Grade` };
+  let file;
+  try {
+    file = await exportClipGrade(c, t.item, midFrame(t), fps, String(t.id).replace(/\W+/g, '').slice(0, 24));
+    const xml = fs.readFileSync(file, 'utf8');
+    const raw = DRX.readClipBody(xml);
+    if (!DRX.roundTrips(raw)) return { ok: false, reason: 'Grade nicht verlustfrei lesbar' };
+    if (DRX.hasKeyframes(raw)) return { ok: false, reason: 'Keyframes im Grade' };
+    const r = DRX.patchNodes(raw, edits);
+    if (r.missing.length) return { ok: false, reason: `Node fehlt: ${r.missing.join(', ')}` };
+    if (r.raw.equals(raw)) return { ok: true, changed: false };
+    const out = file.replace(/\.drx$/i, '_ag.drx');
+    fs.writeFileSync(out, DRX.writeClipBody(xml, r.raw));
+    const applied = await R.tryCall(graph, 'ApplyGradeFromDRX', out, 0);
+    try { fs.unlinkSync(out); } catch (_) { /* egal */ }
+    if (!applied) return { ok: false, reason: 'Resolve hat den Grade nicht übernommen' };
+    t.nodes = await R.nodeMap(t.item);
+    return { ok: true, changed: true };
+  } catch (e) {
+    return { ok: false, reason: e.message };
+  } finally {
+    if (file) { try { fs.unlinkSync(file); } catch (_) { /* egal */ } }
+  }
+}
+
+/** Motion-Effects-Corrector aus der NR-Vorlage (enthält Mo.Est. Type, Motion Range usw. wie von Felix eingestellt). */
+function nrTemplateCorrector(settings) {
+  const f = nrTemplateFile(settings);
+  if (!f || !DRX.hasZstd) return null;
+  try { return DRX.extractCorrector(DRX.readClipBody(fs.readFileSync(f, 'utf8')), label(settings, 'nr') || 'NR', DRX.CT.MOTION); } catch (_) { return null; }
+}
+
 // ---------- Scan ----------
 
 async function scan() {
@@ -443,6 +535,15 @@ async function prepareAnalysis(ids) {
       if (li) await R.tryCall(t.nodes.graph, 'SetLUT', li, idLut);
     }
 
+    // Highlights-Regler, den AutoGrade gesetzt hat, für die Messung auf 0
+    const fpsP = parseFloat(await R.call(c.timeline, 'GetSetting', 'timelineFrameRate')) || 25;
+    for (const t of ready) {
+      const st = state.items[t.id];
+      if (!st.slider || !st.slider.highlights || t.info.compact) continue;
+      const r = await patchClipGrade(c, t, [{ label: label(settings, 'exp'), type: DRX.CT.PRIMARY, set: { [DRX.P.HIGHLIGHTS]: null } }], fpsP);
+      if (r.ok) st.slider.highlights = 0;
+    }
+
     // Rauschen: Standbilder in voller Auflösung (vor dem Abschalten des Post-Clips → Display wie beim Graden)
     const stills = await grabNoiseStills(c, ready, settings);
 
@@ -556,6 +657,9 @@ async function applyCorrections(opts = {}) {
     throw new Error(`LUT-Ordner nicht beschreibbar (${settings.lutDir}). setup.sh ausführen. ${e.message}`);
   }
   const nrTpl = nrTemplateFile(settings);
+  const useSliders = sliderModeOn(settings);
+  const nrCorr = useSliders ? nrTemplateCorrector(settings) : null;
+  const fpsA = parseFloat(await R.call(c.timeline, 'GetSetting', 'timelineFrameRate')) || 25;
 
   const back = await R.switchPage('color');
   const tStart = (await R.tryCall(c.timeline, 'GetStartFrame')) || 0;
@@ -575,9 +679,36 @@ async function applyCorrections(opts = {}) {
       if (!t.info.hasTemplate || !r) continue;
       const st = state.items[cl.id];
       const notes = [...r.notes];
+      const noiseFlag = assessClip(st.m, settings).find((f) => f.code === 'noise');
+      const noisy = !!noiseFlag;
+      // Regler direkt im Grade: Highlights (EXP) und Temporal NR (NR) – geht das nicht, greifen LUT bzw. NR-Vorlage
+      let sliderHl = false, sliderNr = false;
+      if (useSliders && !t.info.compact) {
+        const edits = [];
+        const hlVal = r.highlights ? DRX.highlightsSlider(r.highlights.amount, settings.sliderCalib) : 0;
+        if (hlVal !== ((st.slider && st.slider.highlights) || 0)) {
+          edits.push({ label: label(settings, 'exp'), type: DRX.CT.PRIMARY, set: { [DRX.P.HIGHLIGHTS]: hlVal || null } });
+        }
+        const nrLabel = label(settings, 'nr');
+        if (noisy && !st.nrApplied && nrLabel && t.nodes.map[nrLabel]) edits.push(DRX.nrEdit(nrLabel, noiseFlag.rec, nrCorr));
+        // CDL zuerst setzen, damit der exportierte Grade sie schon enthält
+        for (const key of AUTO_KEYS) await R.setCDL(t.item, nodeIdx(t, settings, key), r.cdl[key]);
+        const res = edits.length ? await patchClipGrade(c, t, edits, fpsA) : { ok: true };
+        if (res.ok) {
+          st.slider = { ...(st.slider || {}), highlights: hlVal };
+          sliderHl = true;
+          if (edits.some((e) => e.type === DRX.CT.MOTION)) {
+            st.nrApplied = true;
+            notes.push(`Temporal NR gesetzt: ${noiseFlag.rec.frames} Frames, Luma ${noiseFlag.rec.luma}, Chroma ${noiseFlag.rec.chroma}${nrCorr ? ' (Mo.Est. aus NR-Vorlage)' : ' – Mo.Est. Type von Hand auf Better'}`);
+          }
+          sliderNr = !!st.nrApplied;
+          if (hlVal) notes.push(`Highlights-Regler ${hlVal}`);
+        } else {
+          notes.push(`Regler nicht gesetzt (${res.reason}) – Ersatz: LUT/Marker`);
+        }
+      }
       // Rauschen: NR-Variante des Node-Baums (Temporal NR vorbereitet), nur wo AutoGrade den Baum gesetzt hat
-      const noisy = assessClip(st.m, settings).some((f) => f.code === 'noise');
-      if (noisy && nrTpl && !t.info.compact && st.treeBy === 'autograde' && !st.nrApplied) {
+      if (noisy && !sliderNr && nrTpl && !t.info.compact && st.treeBy === 'autograde' && !st.nrApplied) {
         if (await R.applyDRX(t.item, c.timeline, nrTpl)) {
           t.nodes = await R.nodeMap(t.item);
           if (hasAutoNodes(t.nodes, settings)) st.nrApplied = true;
@@ -587,12 +718,13 @@ async function applyCorrections(opts = {}) {
       let ok = true;
       if (t.info.compact) ok = !!(await R.setCDL(t.item, 1, r.cdl.compact));
       else for (const key of AUTO_KEYS) ok = !!(await R.setCDL(t.item, nodeIdx(t, settings, key), r.cdl[key])) && ok;
-      const hlRes = await setHighlightLut(t.nodes.graph, t.info.compact ? 1 : nodeIdx(t, settings, 'exp'), r.highlights, settings, idLut);
-      if (r.highlights && hlRes !== 'gesetzt') notes.push(`Highlights-LUT nicht gesetzt (${hlRes})`);
+      // Highlights: Regler (oben) oder Ersatz-LUT; eine eigene LUT wird entfernt, sobald der Regler greift
+      const hlRes = await setHighlightLut(t.nodes.graph, t.info.compact ? 1 : nodeIdx(t, settings, 'exp'), sliderHl ? null : r.highlights, settings, idLut);
+      if (r.highlights && !sliderHl && hlRes !== 'gesetzt') notes.push(`Highlights-LUT nicht gesetzt (${hlRes})`);
       st.corr = {
         exposureStops: r.exposureStops, shadowStops: r.shadowStops, highlightStops: r.highlightStops,
         contrast: r.contrast, pivot: r.pivot, power: r.power, wbGains: r.wbGains, saturation: r.saturation,
-        highlights: hlRes === 'gesetzt' ? r.highlights : null,
+        highlights: r.highlights && (sliderHl || hlRes === 'gesetzt') ? { ...r.highlights, via: sliderHl ? 'regler' : 'lut', slider: sliderHl ? st.slider.highlights : null } : null,
         notes: ok ? notes : [...notes, 'CDL konnte nicht gesetzt werden'], ok,
       };
       const flags = flagsOf(st, settings);
@@ -951,6 +1083,12 @@ async function resetClip(id) {
       if (i) await R.setCDL(t.item, i, IDENTITY_CDL);
     }
     await setHighlightLut(t.nodes.graph, t.info.compact ? 1 : nodeIdx(t, settings, 'exp'), null, settings, ensureLut(settings, 'identity', 0));
+    const st0 = state.items[id] || {};
+    if (st0.slider && st0.slider.highlights && !t.info.compact) {
+      const fps = parseFloat(await R.call(c.timeline, 'GetSetting', 'timelineFrameRate')) || 25;
+      const r = await patchClipGrade(c, t, [{ label: label(settings, 'exp'), type: DRX.CT.PRIMARY, set: { [DRX.P.HIGHLIGHTS]: null } }], fps);
+      if (r.ok) st0.slider.highlights = 0;
+    }
     await R.tryCall(t.item, 'ClearClipColor');
   } finally {
     await back();
@@ -1079,6 +1217,82 @@ async function dumpCurrentClip() {
   };
 }
 
+// ---------- Selbsttest: Regler-Zugriff am echten Resolve ----------
+
+/**
+ * Am Clip unter dem Playhead: Grade exportieren, Highlights −50 im Node EXP (sonst Node 1) setzen, anwenden,
+ * Wirkung über TimelineItem.ExportLUT messen, zurücklesen, Original wiederherstellen. Ergebnis kalibriert
+ * den Highlights-Regler gegen den eigenen Rolloff.
+ */
+async function testSliders() {
+  const { c, settings } = await load();
+  const rep = {
+    node: process.versions.node, electron: process.versions.electron || null, zstd: DRX.hasZstd, steps: [],
+  };
+  const step = (name, ok, detail) => { rep.steps.push({ name, ok, detail: detail ?? null }); return ok; };
+  if (!step('zstd in Electron-Node', DRX.hasZstd, `Node ${process.versions.node}`)) return rep;
+  const back = await R.switchPage('color');
+  const tmp = path.join(GRADE_DIR, 'selftest');
+  try { fs.rmSync(tmp, { recursive: true, force: true }); } catch (_) { /* egal */ }
+  store.ensureDir(tmp);
+  let origFile = null, item = null, graph = null;
+  try {
+    item = await R.call(c.timeline, 'GetCurrentVideoItem');
+    if (!step('Clip unter dem Playhead', !!item)) return rep;
+    graph = await R.call(item, 'GetNodeGraph');
+    const nm = await R.nodeMap(item);
+    const bad = await unsafeTools(graph, nm.count);
+    if (!step('keine Magic Mask o. ä.', !bad.length, bad.join(', ') || null)) return rep;
+    origFile = await exportClipGrade(c, item, null, 25, 'selftest');
+    fs.renameSync(origFile, path.join(tmp, 'original.drx')); origFile = path.join(tmp, 'original.drx');
+    const xml = fs.readFileSync(origFile, 'utf8');
+    const raw = DRX.readClipBody(xml);
+    rep.version = (/DbAppVer="([^"]+)"/.exec(xml) || [])[1] || null;
+    rep.nodes = DRX.listNodes(raw).map((n) => ({ index: n.index, label: n.label, correctors: n.correctors.map((x) => x.type) }));
+    if (!step('Grade lesen + byte-genau schreiben', DRX.roundTrips(raw))) return rep;
+    if (!step('keine Keyframes', !DRX.hasKeyframes(raw))) return rep;
+    const expLabel = label(settings, 'exp');
+    const target = rep.nodes.find((n) => n.label.toUpperCase() === expLabel) ? { label: expLabel } : { index: 1 };
+    rep.target = target.label || `Node ${target.index}`;
+    const lutA = path.join(tmp, 'before.cube'), lutB = path.join(tmp, 'after.cube');
+    const lutType = c.resolve.EXPORT_LUT_33PTCUBE ?? 1;
+    const okA = await R.tryCall(item, 'ExportLUT', lutType, lutA);
+    step('ExportLUT vorher', !!okA && fs.existsSync(lutA));
+    const V = -50;
+    const r = DRX.patchNodes(raw, [{ ...target, type: DRX.CT.PRIMARY, set: { [DRX.P.HIGHLIGHTS]: V } }]);
+    const pf = path.join(tmp, 'patched.drx');
+    fs.writeFileSync(pf, DRX.writeClipBody(xml, r.raw));
+    if (!step('ApplyGradeFromDRX (Highlights −50)', !!(await R.tryCall(graph, 'ApplyGradeFromDRX', pf, 0)))) return rep;
+    const readFile = await exportClipGrade(c, item, null, 25, 'selftest_read');
+    const readRaw = DRX.readClipBody(fs.readFileSync(readFile, 'utf8'));
+    fs.unlinkSync(readFile);
+    const got = target.label ? DRX.nodeParams(readRaw, target.label, DRX.CT.PRIMARY) : DRX.nodeParamsByIndex(readRaw, target.index, DRX.CT.PRIMARY);
+    const hv = got && got[DRX.P.HIGHLIGHTS] ? got[DRX.P.HIGHLIGHTS].f32 : null;
+    step('Wert nach dem Anwenden zurückgelesen', hv === V, hv);
+    rep.otherNodesUnchanged = DRX.listNodes(readRaw).length === DRX.listNodes(raw).length;
+    const okB = await R.tryCall(item, 'ExportLUT', lutType, lutB);
+    if (okA && okB && fs.existsSync(lutA) && fs.existsSync(lutB)) {
+      const ga = DRX.cubeGray(DRX.parseCube(fs.readFileSync(lutA, 'utf8')));
+      const gb = DRX.cubeGray(DRX.parseCube(fs.readFileSync(lutB, 'utf8')));
+      const { highlightCurve } = require('./correction');
+      rep.gray = ga.map(([x, a], i) => [+x.toFixed(3), +a.toFixed(4), +gb[i][1].toFixed(4)]);
+      const lowDelta = Math.max(...ga.filter(([x]) => x < 0.3).map(([, a], i) => Math.abs(a - gb[i][1])));
+      const cal = DRX.calibrateHighlights(ga, gb, V, highlightCurve);
+      step('Highlights wirken (Lichter runter, Tiefen fast gleich)', !!cal && lowDelta < 0.02, cal ? { ...cal, lowDelta: +lowDelta.toFixed(4) } : { lowDelta });
+      if (cal && lowDelta < 0.02) { store.saveSettings({ sliderCalib: { highlightsPerAmount: +cal.highlightsPerAmount.toFixed(1), at: new Date().toISOString(), resolve: rep.version } }); rep.calibrated = true; }
+    } else step('Wirkung messen (ExportLUT)', false, 'ExportLUT nicht verfügbar');
+  } catch (e) {
+    step('Fehler', false, e.message);
+  } finally {
+    if (origFile && graph && fs.existsSync(origFile)) {
+      step('Original-Grade wiederhergestellt', !!(await R.tryCall(graph, 'ApplyGradeFromDRX', origFile, 0)));
+    }
+    await back();
+  }
+  rep.ok = rep.steps.every((x) => x.ok);
+  return rep;
+}
+
 const getSettings = () => store.loadSettings();
 const saveSettings = (patch) => store.saveSettings(patch);
 
@@ -1086,5 +1300,5 @@ module.exports = {
   PROXY_DIR, STILL_DIR, setProgressSink, cancel, frameToTc,
   scan, prepareAnalysis, saveMeasurements, applyCorrections, applyLook, setAutoEnabled,
   createTemplate, applyTemplate, autoSetup, restoreOriginal, listGalleryStills, useGalleryStill, useTemplateFile, findTemplateInGallery, resetClip, setLocked, setCamera, forgetAnalysis,
-  checkProject, fixProject, dumpCurrentClip, getSettings, saveSettings,
+  checkProject, fixProject, dumpCurrentClip, getSettings, saveSettings, testSliders,
 };

@@ -5,6 +5,7 @@ const CHANNELS = new Set([
   'connect', 'scan', 'prepareAnalysis', 'saveMeasurements', 'applyCorrections', 'applyLook',
   'createTemplate', 'setAutoEnabled', 'autoSetup', 'restoreOriginal', 'listGalleryStills', 'useGalleryStill', 'findTemplateInGallery', 'pickTemplateFile', 'applyTemplate', 'resetClip', 'setLocked', 'setCamera', 'forgetAnalysis',
   'checkProject', 'fixProject', 'dumpCurrentClip', 'getSettings', 'saveSettings', 'cancel',
+  'testSliders', 'checkUpdate', 'installUpdate', 'reloadPanel',
 ]);
 
 contextBridge.exposeInMainWorld('ag', {

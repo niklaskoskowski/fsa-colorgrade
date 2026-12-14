@@ -17,6 +17,7 @@
       </div>
     </div>
     <div class="top-actions">
+      <button id="btnUpdateBadge" class="update-badge" hidden title="Neue Version auf GitHub – Details unter Diagnose">⬆ Update</button>
       <span id="conn" class="dot" title="Verbindung"></span>
       <button id="btnRescan" class="ghost" title="Liest die Timeline neu ein: Kameras erkennen, Gruppen zuweisen, Status aktualisieren. Ändert nichts am Grade.">↻ Timeline einlesen</button>
     </div>
@@ -222,7 +223,13 @@
             <input data-key="noiseLuma" type="number" min="0.5" max="8" step="0.1"></label>
           <label class="row">Rauschen Chroma ab (σ, 8 Bit)
             <input data-key="noiseChroma" type="number" min="0.5" max="8" step="0.1"></label>
-          <label class="row check"><input data-key="highlightRolloff" type="checkbox"> Überstrahlte Lichter im EXP-Node abrollen (1D-LUT)</label>
+          <label class="row check"><input data-key="highlightRolloff" type="checkbox"> Überstrahlte Lichter im EXP-Node zurückholen</label>
+          <div class="row">Highlights / NR setzen über
+            <div class="seg" id="segSlider">
+              <button data-v="auto">Regler (Grade)</button>
+              <button data-v="off">nur LUT / Marker</button>
+            </div>
+          </div>
           <p class="muted small">Kleinere Werte = strenger. Felix' Regel: lieber einmal zu oft markieren.</p>
         </div>
 
@@ -304,6 +311,30 @@
     <!-- DIAGNOSE -->
     <section id="tab-diag" class="tab">
       <div class="cards">
+        <div class="card wide" id="cardUpdate">
+          <h2>Update</h2>
+          <p class="muted small">Holt den neuesten Stand direkt aus GitHub (<span id="updRepo">–</span>) und installiert ihn in den Plugin-Ordner.
+            <code>WorkflowIntegration.node</code>, das Gesichtsmodell und eigene Vorlagen bleiben. Danach das Plugin-Fenster schließen und neu öffnen.</p>
+          <p id="updState" class="small">–</p>
+          <ul id="updChanges" class="changes" hidden></ul>
+          <div class="btn-group">
+            <button id="btnUpdCheck" class="ghost">Nach Update suchen</button>
+            <button id="btnUpdInstall" class="primary" hidden>Update installieren</button>
+          </div>
+        </div>
+        <div class="card wide">
+          <h2>Regler-Zugriff (Highlights, Temporal NR)</h2>
+          <p class="muted small">Die Resolve-API kann nur CDL und LUT setzen. AutoGrade setzt <b>Highlights</b> (EXP) und <b>Temporal NR</b> (NR) trotzdem:
+            Grade des Clips als Still exportieren, nur diese Nodes ändern, zurückschreiben – alle anderen Nodes bleiben byte-genau.
+            Clips mit Keyframes oder Magic Mask werden nicht angefasst (dann Ersatz-LUT bzw. Marker).</p>
+          <p class="muted small">Selbsttest am Clip unter dem Playhead: setzt Highlights −50, misst die Wirkung über eine exportierte LUT,
+            liest den Wert zurück, stellt den Original-Grade wieder her und kalibriert den Regler. Einmal pro Resolve-Version laufen lassen.</p>
+          <div class="btn-group">
+            <button id="btnSliderTest" class="ghost">Selbsttest starten</button>
+            <span id="sliderTestState" class="muted small"></span>
+          </div>
+          <div id="sliderTestOut" class="checklist"></div>
+        </div>
         <div class="card wide">
           <h2>Projekt-Farbmanagement</h2>
           <p class="muted small">Empfohlen: DaVinci YRGB Color Managed, Timeline DaVinci Wide Gamut/Intermediate, Ausgabe Rec.709 Gamma 2.4.

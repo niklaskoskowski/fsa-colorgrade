@@ -5,6 +5,6 @@
   "main": "main.js",
   "private": true,
   "scripts": {
-    "test": "node tests/core.test.js"
+    "test": "node tests/core.test.js && node tests/drx.test.js && node tests/updater.test.js && node tests/service.mock.test.js"
   }
 }

@@ -412,7 +412,7 @@ function fillSettings() {
   });
   $$('#segMode button').forEach((b) => b.classList.toggle('active', b.dataset.v === s.mode));
   $$('#segWb button').forEach((b) => b.classList.toggle('active', b.dataset.v === s.wbMode));
-  for (const [id, key] of [['#segPipeline', 'pipeline'], ['#segContrast', 'contrastMode'], ['#segSat', 'satMethod']]) {
+  for (const [id, key] of [['#segPipeline', 'pipeline'], ['#segContrast', 'contrastMode'], ['#segSat', 'satMethod'], ['#segSlider', 'sliderMode']]) {
     $$(`${id} button`).forEach((b) => b.classList.toggle('active', b.dataset.v === s[key]));
   }
   $$('[data-node]').forEach((el) => { el.value = s.nodes[el.dataset.node] || ''; });
@@ -436,6 +436,32 @@ async function checkProject() {
     r.checks.map((c) => `<span title="${esc(c.key)}">${esc(c.key)}</span><span title="${esc(c.have)}">${esc(c.have ?? '–')}</span><span title="${esc(c.want)}">${esc(c.want)}</span><span>${c.ok ? '✓' : '✗'}</span>`).join('') +
     (r.groups.length ? `<span class="h">Color Group</span><span class="h">Pre-Clip-Nodes</span><span class="h">Post-Clip-Nodes</span><span></span>` +
       r.groups.map((g) => `<span>${esc(g.name)} (${g.clips} Clips)</span><span>${g.pre}</span><span>${g.post}</span><span>${g.pre && g.post ? '✓' : '✗'}</span>`).join('') : '');
+}
+
+// ---------------- Update ----------------
+
+async function checkUpdate(silent = false) {
+  $('#updRepo').textContent = `${app.settings.updateRepo} · ${app.settings.updateBranch}`;
+  const r = await api('checkUpdate');
+  app.update = r;
+  const short = (c) => (c ? c.slice(0, 7) : '–');
+  const inst = r.installed.commit ? `${short(r.installed.commit)}${r.installed.linked ? ' (Entwicklermodus)' : ''}` : `${r.installed.version || '?'} (Stand unbekannt)`;
+  $('#updState').innerHTML = r.available
+    ? `Installiert: <b>${esc(inst)}</b> · Neu auf GitHub: <b>${short(r.latest.commit)}</b> vom ${esc(new Date(r.latest.date).toLocaleDateString())}`
+    : `✓ Aktuell (<b>${esc(inst)}</b>).`;
+  $('#updChanges').hidden = !(r.available && r.changes.length);
+  $('#updChanges').innerHTML = r.changes.slice(0, 12).map((x) => `<li>${esc(x)}</li>`).join('');
+  $('#btnUpdInstall').hidden = !r.available || r.installed.linked;
+  $('#btnUpdateBadge').hidden = !r.available;
+  if (!silent) toast(r.available ? 'Update verfügbar.' : 'AutoGrade ist aktuell.');
+}
+
+function renderSliderTest(r) {
+  const fmt = (d) => (d == null ? '' : typeof d === 'object' ? JSON.stringify(d) : String(d));
+  $('#sliderTestOut').innerHTML = r.steps.map((x) => `<div class="${x.ok ? '' : 'bad'}"><span>${x.ok ? '✓' : '✗'}</span><span>${esc(x.name)}${x.detail != null ? ` <small>${esc(fmt(x.detail))}</small>` : ''}</span></div>`).join('') +
+    (r.nodes ? `<div><span></span><small>Resolve ${esc(r.version || '?')} · Node ${esc(r.node)} · Ziel ${esc(r.target || '–')} · Nodes: ${esc(r.nodes.map((n) => n.label || `#${n.index}`).join(', '))}</small></div>` : '');
+  $('#sliderTestState').textContent = r.ok ? `Regler-Zugriff funktioniert${r.calibrated ? ' – kalibriert' : ''}.` : 'Regler-Zugriff nicht verfügbar – AutoGrade nutzt LUT/Marker.';
+  log(`Selbsttest Regler: ${JSON.stringify(r)}`);
 }
 
 // ---------------- Events ----------------
@@ -627,6 +653,26 @@ function bind() {
     await rescan();
   }));
 
+  // Update
+  $('#btnUpdCheck').addEventListener('click', () => task('Suche Update …', () => checkUpdate(false)));
+  $('#btnUpdateBadge').addEventListener('click', () => { $('.tabs button[data-tab=diag]').click(); $('#cardUpdate').scrollIntoView({ behavior: 'smooth' }); });
+  $('#btnUpdInstall').addEventListener('click', async () => {
+    const r = app.update; if (!r || !r.available) return;
+    if (!confirm(`Update ${r.latest.commit.slice(0, 7)} installieren?\n\n${r.changes.slice(0, 8).join('\n')}`)) return;
+    await task('Installiere Update …', async () => {
+      const res = await api('installUpdate', r.latest.commit);
+      toast(`Update installiert (${res.files} Dateien). Plugin-Fenster schließen und über Workspace → Workflow Integrations neu öffnen.`);
+      $('#btnUpdInstall').hidden = true; $('#btnUpdateBadge').hidden = true;
+      $('#updState').innerHTML = `Installiert: <b>${res.commit.slice(0, 7)}</b> – Plugin-Fenster neu öffnen, damit es aktiv wird.`;
+    });
+  });
+  $('#btnSliderTest').addEventListener('click', () => task('Selbsttest Regler …', async () => renderSliderTest(await api('testSliders'))));
+  $('#segSlider').addEventListener('click', async (e) => {
+    const v = e.target.dataset?.v; if (!v) return;
+    $$('#segSlider button').forEach((b) => b.classList.toggle('active', b.dataset.v === v));
+    await saveSettings({ sliderMode: v }, true);
+  });
+
   // Diagnose
   $('#btnCheck').addEventListener('click', () => task('Prüfe Projekt …', checkProject));
   $('#btnFix').addEventListener('click', async () => {
@@ -661,6 +707,7 @@ function bind() {
     $('#conn').className = 'dot on';
     await task('Lese Timeline …', rescan);
     checkProject().catch(() => {});
+    checkUpdate(true).catch((e) => log(`Update-Prüfung: ${e.message}`));
   } catch (e) {
     $('#conn').className = 'dot off';
     $('#ctx').textContent = e.message;

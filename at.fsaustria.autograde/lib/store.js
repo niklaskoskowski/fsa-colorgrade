@@ -14,7 +14,7 @@ const SETTINGS_FILE = path.join(ROOT, 'settings.json');
 const DEFAULT_SETTINGS = {
   version: 3, // bei Änderung der Standard-Kameraprofile erhöhen (gespeicherte Profile werden dann ersetzt)
   pipeline: 'groups', // 'groups' = Color Groups nach FSA-Doku · 'rcm' = Resolve Color Management
-  nodes: { exp: 'EXP', bal: 'BAL', contrast: 'CONTRAST', sat: 'SAT', look: 'LOOK' },
+  nodes: { exp: 'EXP', bal: 'BAL', contrast: 'CONTRAST', sat: 'SAT', look: 'LOOK', nr: 'NR' },
   contrastMode: 'fit', // 'fit' = Kontrast + Pivot + Gamma · 'pivot' = nur Kontrast + Pivot (Felix-strikt)
   satMethod: 'hsv', // 'hsv' = SAT-Node in HSV, nur Kanal 2 · 'cdl' = CDL-Sättigung
   assignGroups: true,
@@ -46,6 +46,11 @@ const DEFAULT_SETTINGS = {
   noiseChroma: 2.0,
   noiseMaxClips: 200,
   nrTemplatePath: null, // Node-Baum mit vorbereiteter Temporal NR (Better, 3 Frames, niedriger Threshold)
+  // Regler, die die API nicht kennt (Highlights, Temporal NR), über den Grade (.drx) setzen. 'auto' | 'off'
+  sliderMode: 'auto',
+  sliderCalib: null, // { highlightsPerAmount } aus dem Selbsttest
+  updateRepo: 'niklaskoskowski/fsa-colorgrade',
+  updateBranch: 'main',
   sampleFps: 2,
   maxSamplesPerClip: 16,
   dynamicStops: 1.0,

@@ -215,3 +215,10 @@ textarea { width: 100%; background: #101012; border: 1px solid var(--line); bord
 .flag.info { color: var(--muted); }
 .list-title { display: flex; align-items: baseline; justify-content: space-between; gap: 10px; flex-wrap: wrap; margin-top: 18px; }
 .list-title h2 { margin: 0; }
+
+.update-badge { background: var(--accent); border-color: var(--accent); color: #1a1205; font-weight: 600; padding: 4px 10px; font-size: 12px; }
+.changes { margin: 6px 0 10px; padding-left: 18px; font-size: 12px; color: var(--muted); }
+.checklist { display: flex; flex-direction: column; gap: 4px; margin-top: 10px; font-size: 12px; }
+.checklist div { display: grid; grid-template-columns: 18px minmax(0, 1fr); gap: 6px; }
+.checklist .bad { color: #ff9b94; }
+.checklist small { color: var(--muted); overflow-wrap: anywhere; }

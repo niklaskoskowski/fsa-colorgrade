@@ -12,11 +12,29 @@ const R = require('../lib/resolve');
 const store = require('../lib/store');
 const service = require('../lib/service');
 const A = require('../lib/analyze');
+const D = require('../lib/drx');
+
+/** Echter Resolve-Grade (Capture) mit den Nodes des FSA-Baums: Node 1 der Capture, vervielfacht und beschriftet. */
+function makeGradeXml(labels) {
+  const xml = fs.readFileSync(path.join(__dirname, 'fixtures', 'drx', 'blur-key-motionfx.drx'), 'utf8');
+  const raw = D.readClipBody(xml);
+  const root = D.decode(raw), g = root.find((x) => x.field === 1 && x.wire === 2);
+  const graph = D.decode(g.value);
+  const at = graph.findIndex((x) => x.field === 7);
+  const base = D.decode(graph[at].value).filter((x) => ![1, 2, 6].includes(x.field));
+  const nodes = labels.map((l, i) => ({ field: 7, wire: 2, value: D.encode([
+    { field: 1, wire: 0, value: BigInt(i + 2) }, { field: 2, wire: 0, value: BigInt(i + 1) },
+    ...base.filter((x) => x.field < 6), { field: 6, wire: 2, value: Buffer.from(l) }, ...base.filter((x) => x.field > 6),
+  ]) }));
+  graph.splice(at, 1, ...nodes);
+  g.value = D.encode(graph);
+  return D.writeClipBody(xml, D.encode(root));
+}
 
 const TREE = ['NR', 'EXP', 'BAL', 'CONTRAST', 'SAT', 'TEMP', 'TRIM', 'LOOK', 'FINAL'];
 function makeGraph(labels) {
   const luts = {}, enabled = {};
-  return {
+  const api = {
     labels, luts, enabled,
     GetNumNodes: async () => labels.length,
     GetNodeLabel: async (i) => labels[i - 1],
@@ -24,8 +42,14 @@ function makeGraph(labels) {
     GetLUT: async (i) => luts[i] || '',
     SetNodeEnabled: async (i, e) => { enabled[i] = e; return true; },
     GetToolsInNode: async () => [],
-    ApplyGradeFromDRX: async () => { labels.splice(0, labels.length, ...TREE); return true; },
+    ApplyGradeFromDRX: async (f) => {
+      const txt = fs.existsSync(f) ? fs.readFileSync(f, 'utf8') : '';
+      if (/<pClipFullVer>/.test(txt) && api.owner) { api.owner.gradeXml = txt; api.applied.push(txt); return true; }
+      labels.splice(0, labels.length, ...TREE); return true;
+    },
+    applied: [],
   };
+  return api;
 }
 const postLog = [];
 function makeGroup(name) {
@@ -39,10 +63,11 @@ groups[0].pre.luts[1] = 'Felix/eigener_CST.cube'; // schon von Hand eingerichtet
 
 function makeItem(id, start, end, file, meta, labels) {
   const graph = makeGraph(labels);
+  let it;
   const props = { 'File Name': file, 'File Path': `/media/${file}`, 'Video Codec': 'H.265' };
   const mpi = { GetUniqueId: async () => `mpi-${id}`, GetClipProperty: async (k) => (k ? props[k] : props), SetClipProperty: async () => true, GetMetadata: async () => meta };
-  const it = {
-    cdl: {}, graph, color: null, group: null,
+  it = {
+    cdl: {}, graph, color: null, group: null, gradeXml: null, start, end,
     GetMediaPoolItem: async () => mpi, GetStart: async () => start, GetEnd: async () => end,
     GetUniqueId: async () => id, GetName: async () => file, GetClipEnabled: async () => true,
     GetNodeGraph: async () => graph, GetSourceStartFrame: async () => 0,
@@ -54,6 +79,7 @@ function makeItem(id, start, end, file, meta, labels) {
     SetCDL: async (o) => { it.cdl[o.NodeIndex] = o; return true; },
     SetClipColor: async (c) => { it.color = c; return true; }, ClearClipColor: async () => { it.color = null; return true; },
   };
+  graph.owner = it;
   return it;
 }
 const items = [
@@ -66,11 +92,15 @@ const items = [
 const overlay = makeItem('o1', 86450, 86470, 'C0002.MP4', { 'Camera Type': 'ILCE-7SM3' }, [...TREE]);
 
 // Gallery: Export schreibt Bild + Begleit-.drx; Format "drx" gibt es laut Doku nicht
-const mkAlbum = (name, stills) => ({
+const mkAlbum = (name, stills) => { const album = {
   name, stills,
   GetStills: async () => stills, GetLabel: async (st) => st.label,
   ExportStills: async (list, dir, prefix, format) => {
-    if (format === 'drx') return false;
+    if (format === 'drx') {
+      if (!album.drxExport) return false; // ältere Resolve-Versionen: kein drx-Export
+      list.forEach((st, i) => { if (st.item && st.item.gradeXml) fs.writeFileSync(path.join(dir, `${prefix}_1.${i + 1}.1.drx`), st.item.gradeXml); });
+      return true;
+    }
     list.forEach((st, i) => {
       fs.writeFileSync(path.join(dir, `${prefix}_1.${i + 1}.1.${format}`), 'img');
       fs.writeFileSync(path.join(dir, `${prefix}_1.${i + 1}.1.drx`), `<Gallery>${st.labels.map((l) => `<Label>${l}</Label>`).join('')}</Gallery>`);
@@ -78,7 +108,7 @@ const mkAlbum = (name, stills) => ({
     return true;
   },
   DeleteStills: async () => true,
-});
+  }; return album; };
 const powerGrades = mkAlbum('PowerGrade 1', []);
 const current = mkAlbum('Stills 1', [{ label: 'Look Test', labels: ['Look'] }]);
 const gallery = {
@@ -94,10 +124,17 @@ const timeline = {
   GetSetting: async (k) => ps[k], GetStartFrame: async () => 86400, GetMarkers: async () => markers,
   AddMarker: async (f, color, name, note, d, cd) => { markers[f] = { color, name, customData: cd }; return true; },
   DeleteMarkerAtFrame: async (f) => { delete markers[f]; return true; },
-  GetCurrentVideoItem: async () => items[0], GrabStill: async () => ({ label: '', labels: TREE }),
+  GetCurrentVideoItem: async () => itemAtPlayhead(),
+  GrabStill: async () => ({ label: '', labels: TREE, item: itemAtPlayhead() }),
   tc: '01:00:00:00', tcLog: [],
   GetCurrentTimecode: async () => timeline.tc, SetCurrentTimecode: async (tc) => { timeline.tc = tc; timeline.tcLog.push(tc); return true; },
 };
+function itemAtPlayhead() {
+  const [h, m, sec, f] = timeline.tc.split(':').map(Number);
+  const fr = ((h * 60 + m) * 60 + sec) * 25 + f;
+  const top = [overlay, ...items].find((x) => x.start <= fr && fr < x.end);
+  return top ? top.item || top : items[0];
+}
 const project = {
   GetName: async () => 'Testprojekt', GetCurrentTimeline: async () => timeline,
   GetSetting: async (k) => ps[k], SetSetting: async (k, v) => { ps[k] = v; return true; },
@@ -367,5 +404,44 @@ R.renderProxy = async (_p, _t, o) => {
   assert.strictEqual(cam8.group.name, 'Rec.709');
   assert(by().i7.flags.some((f) => f.code === 'eightBit' && /C-Log3/.test(f.text)));
   console.log('✓ Bilder immer sRGB, 8-Bit-„Log“ → Rec.709 mit Hinweis');
+
+  // ---------- Regler über den Grade (.drx): Highlights im EXP, Temporal NR im NR ----------
+  current.drxExport = true;
+  items[1].gradeXml = makeGradeXml(TREE);
+  items[1].graph.luts[2] = '';
+  s = await service.forgetAnalysis(['i2']);
+  await service.saveMeasurements([{ id: 'i2', m: { ...agg(blown), noise: { ok: true, luma: 2.4, chroma: 2.6, blocks: 30 } } }]);
+  r = await service.applyCorrections();
+  i2 = r.items.find((x) => x.id === 'i2');
+  const g2 = D.readClipBody(items[1].gradeXml);
+  const hl = D.nodeParams(g2, 'EXP', D.CT.PRIMARY)[D.P.HIGHLIGHTS];
+  assert(hl && hl.f32 < 0 && i2.corr.highlights.via === 'regler' && i2.corr.highlights.slider === hl.f32, JSON.stringify(i2.corr));
+  assert(!/AutoGrade_HL_/.test(items[1].graph.luts[2] || ''), 'mit Regler keine Ersatz-LUT');
+  const nr = D.nodeParams(g2, 'NR', D.CT.MOTION);
+  assert(nr[D.ME.FRAMES].varint === 6 && nr[D.ME.TEMPORAL_LUMA].f32 === 6 && nr[D.ME.TEMPORAL_CHROMA].f32 === 8, JSON.stringify(nr));
+  assert(i2.flags.some((f) => f.code === 'nrApplied'));
+  // alle anderen Nodes unverändert
+  const origGrade = D.readClipBody(makeGradeXml(TREE));
+  for (const l of ['BAL', 'CONTRAST', 'SAT', 'TEMP', 'FINAL']) {
+    for (const ty of [1, 9, 15]) assert.deepStrictEqual(D.extractCorrector(g2, l, ty), D.extractCorrector(origGrade, l, ty), `${l}/${ty}`);
+  }
+  const nApplied = items[1].graph.applied.length;
+  await service.applyCorrections();
+  assert.strictEqual(items[1].graph.applied.length, nApplied, 'gleiche Werte → kein erneutes Anwenden');
+  // Analyse: Highlights-Regler für die Messung auf 0, NR bleibt
+  await service.forgetAnalysis(['i2']);
+  await service.prepareAnalysis(['i2']);
+  const gNeutral = D.readClipBody(items[1].gradeXml);
+  assert(!D.nodeParams(gNeutral, 'EXP', D.CT.PRIMARY)[D.P.HIGHLIGHTS], 'Highlights für die Messung neutral');
+  assert.strictEqual(D.nodeParams(gNeutral, 'NR', D.CT.MOTION)[D.ME.FRAMES].varint, 6);
+  // Keyframes im Grade → nicht anfassen, Ersatz-LUT
+  items[1].gradeXml = fs.readFileSync(path.join(__dirname, 'fixtures', 'drx', 'keyframed-grade.drx'), 'utf8');
+  const kfBefore = items[1].gradeXml;
+  await service.saveMeasurements([{ id: 'i2', m: agg(blown) }]);
+  r = await service.applyCorrections();
+  assert.strictEqual(items[1].gradeXml, kfBefore);
+  assert(r.items.find((x) => x.id === 'i2').corr.notes.some((n) => /Keyframes/.test(n)));
+  assert(/AutoGrade_HL_/.test(items[1].graph.luts[2]), 'Ersatz: Highlights-LUT');
+  console.log('✓ Regler über den Grade: Highlights + Temporal NR gesetzt, Rest byte-genau, Messung neutral, Keyframes → Ersatz-LUT');
   console.log('\nAlle Ablauftests bestanden.');
 })().catch((e) => { console.error(e); process.exit(1); });

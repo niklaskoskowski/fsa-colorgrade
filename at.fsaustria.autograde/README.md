@@ -9,7 +9,7 @@ Panel-Plugin (Workflow Integration, macOS). Arbeitet im Standard-Node-Baum der F
 | `CONTRAST` | Slope + Offset = Kontrast um Pivot, optional Power (Gamma) für Tiefen/Lichter | keine Farbverschiebung |
 | `SAT` | Slope = Gain im **HSV**-Node (nur Kanal 2 aktiv) | keine Farbverschiebung |
 
-Zusätzlich im `EXP`-Node: **Highlight-Rolloff** als 1D-LUT, wenn die Lichter überstrahlen (Ersatz für den Highlights-Regler, den die API nicht erreicht). Eine fremde LUT im EXP-Node bleibt unangetastet.
+Zusätzlich, wenn die Lichter überstrahlen: der **Highlights-Regler** im `EXP`-Node, und bei Rauschen **Temporal NR** im Node `NR` (siehe *Regler, die die API nicht kennt*). Wo das nicht geht, Ersatz: weicher Rolloff als 1D-LUT im EXP-Node bzw. Marker mit NR-Empfehlung. Eine fremde LUT im EXP-Node bleibt unangetastet.
 
 Alle anderen Nodes (TEMP, HDR, WARPER, CURVES, TRIM, PW1–3, TEXTURE, FINAL) fasst das Plugin nie an. `NR` nur über eine optionale NR-Vorlage (siehe unten).
 
@@ -71,6 +71,28 @@ AutoGrade exportiert pro Clip ein Standbild in voller Auflösung (das Proxy ist 
 
 Die API kann Motion Effects nicht setzen. Für echte Automatik: einen Clip mit dem Node-Baum nehmen, im Node `NR` Temporal NR einstellen und unter *Einstellungen → Node-Baum → NR-Vorlage* erfassen (oder als `.drx` nach `templates/nr/` legen). Verrauschte Clips, deren Baum AutoGrade gesetzt hat, bekommen dann diese Variante.
 
+## Regler, die die API nicht kennt
+
+Die Scripting-API (auch Resolve 21) setzt in einem Node nur CDL und LUT. Highlights, Shadows, Kontrast/Pivot als Regler, Motion Effects usw. sind nicht erreichbar.
+AutoGrade geht deshalb über den Grade selbst:
+
+1. Clip-Grade als Gallery-Still exportieren (`.drx`, danach wieder gelöscht),
+2. im Grade-Body (zstd-komprimiertes Protobuf) **nur** die eigenen Nodes per Label ändern – `EXP`: Highlights, `NR`: Temporal NR (Frames 3, Luma/Chroma-Threshold pro Clip),
+3. mit `Graph.ApplyGradeFromDRX` zurückschreiben.
+
+Alle anderen Nodes, Fenster, Qualifier, OFX, LUTs bleiben byte-genau (getestet an echten Resolve-19- und -21-Captures).
+Nicht angefasst werden Clips mit **Keyframes** (würden verloren gehen) und mit **Magic Mask** u. ä. (Masken stecken nicht im Grade) – dort greift der Ersatz.
+Mo.Est. Type „Better“ hat noch keine bekannte Parameter-ID: mit einer **NR-Vorlage** (einmal im Node NR einstellen und erfassen) übernimmt AutoGrade Felix' Motion-Effects-Einstellungen komplett und setzt nur die Thresholds pro Clip.
+
+**Selbsttest** (*Diagnose → Regler-Zugriff*): am Clip unter dem Playhead Highlights −50 setzen, Wirkung über `ExportLUT` messen, Wert zurücklesen, Original wiederherstellen. Kalibriert dabei, welcher Reglerwert dem gemessenen Überstrahlen entspricht. Einmal pro Resolve-Version laufen lassen.
+Voraussetzung: Resolves Electron bringt Node ≥ 22.15 mit (zstd). Sonst meldet der Selbsttest das und AutoGrade nutzt den Ersatz.
+
+Format und Parameter-IDs: Reverse-Engineering von [davinci-resolve-mcp](https://github.com/samuelgursky/davinci-resolve-mcp) (MIT), siehe `THIRD_PARTY_NOTICES.md`.
+
+## Update
+
+*Diagnose → Update* (oder das orange **⬆ Update** oben) holt den neuesten Stand von `main` direkt aus GitHub und installiert ihn in den Plugin-Ordner; danach Plugin-Fenster neu öffnen. `setup.sh` übergibt den Plugin-Ordner dafür dem Benutzer – bestehende Installationen **einmal** neu mit `./setup.sh` installieren. Im Entwicklermodus (`--link`) stattdessen `git pull`.
+
 ## Sättigung
 
 SAT zielt auf ein absolutes Chroma-Niveau der bunten Bildteile (75. Perzentil, Ziel 0.13, einstellbar), berücksichtigt, dass CONTRAST die Chroma schon mit anhebt, gleicht Kameras untereinander an und begrenzt bei Neonfarben und Hauttönen.
@@ -99,7 +121,7 @@ Vor dem ersten Eingriff legt AutoGrade pro Clip eine lokale Grade-Version **„A
 - Schreiben kann die API in einen Node nur **CDL** (Slope/Offset/Power/Sättigung) und **LUT**. Wheels, Kontrast-Regler, Curves, Qualifier, Windows, Node-Gamma/-Farbraum und das Anlegen von Nodes sind nicht erreichbar. Deshalb kommt der Node-Baum aus einem Template, und Kontrast wird als Slope/Offset gesetzt.
 - Ob Resolve CDL-Werte an den Primary-Wheels anzeigt, ist nicht dokumentiert. Bitte beim ersten Lauf prüfen.
 - Keine Keyframes: Lichtsprünge werden nur markiert.
-- Kein Zugriff auf Motion Effects (NR) und den Highlights-Regler: NR über eine Vorlage, Highlights über eine 1D-LUT im EXP-Node.
+- Kein API-Zugriff auf Regler wie Highlights oder Motion Effects – AutoGrade umgeht das über den Grade (`.drx`), siehe oben.
 - Ist SAT nicht als HSV-Node eingerichtet, würde der Gain die Helligkeit ändern. Dann *Sättigungs-Node → CDL-Sättigung* wählen.
 
 ## Fehlersuche
@@ -112,4 +134,4 @@ Vor dem ersten Eingriff legt AutoGrade pro Clip eine lokale Grade-Version **„A
 
 ## Tests
 
-`node tests/core.test.js` · `node tests/service.mock.test.js` · `python3 tests/ui_test.py`
+`node tests/core.test.js` · `node tests/drx.test.js` · `node tests/updater.test.js` · `node tests/service.mock.test.js` · `python3 tests/ui_test.py`

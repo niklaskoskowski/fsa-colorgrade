@@ -52,6 +52,14 @@ if [[ "${1:-}" == "--link" ]]; then
   ok "Verlinkt (Entwicklermodus): $DEST_ROOT/$ID → $HERE"
 else
   sudo rsync -a --exclude tests --exclude '.DS_Store' "$HERE/" "$DEST_ROOT/$ID/"
+  # Plugin-Ordner gehört dem Benutzer → Updates aus dem Plugin heraus ohne Admin-Passwort
+  sudo chown -R "$(id -un)" "$DEST_ROOT/$ID"
+  # installierten Stand merken (für „Update prüfen“)
+  COMMIT="$(git -C "$HERE" rev-parse HEAD 2>/dev/null || true)"
+  if [[ -n "$COMMIT" ]]; then
+    FILES="$(cd "$HERE" && git ls-files . | grep -v '^tests/' | sed 's/.*/"&"/' | paste -sd, -)"
+    printf '{"commit":"%s","date":"%s","files":[%s]}\n' "$COMMIT" "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$FILES" > "$DEST_ROOT/$ID/version.json"
+  fi
   ok "Installiert: $DEST_ROOT/$ID"
 fi
 sudo xattr -dr com.apple.quarantine "$DEST_ROOT/$ID" 2>/dev/null || true
