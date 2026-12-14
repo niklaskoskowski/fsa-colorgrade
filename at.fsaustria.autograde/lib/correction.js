@@ -247,14 +247,21 @@ function computeCorrections(clips, s) {
     if (s.highlightRolloff !== false) {
       const p99 = m.p99 != null ? m.p99 : p98;
       const sh99 = shifted(p99, dm * k);
+      const clipF = m.clipFrac || 0;
+      // Ersatz-LUT (unsichtbar für den Coloristen → vorsichtig, in Vierteln für wiederverwendbare Dateien)
       let a = CM.clamp((sh99 - 0.94) / 0.05, 0, 1);
-      if ((m.clipFrac || 0) > 0.003) a = Math.max(a, 0.25);
-      if ((m.clipFrac || 0) > 0.12) a = Math.min(a, 0.75); // große ausgefressene Flächen nicht grau ziehen
+      if (clipF > 0.003) a = Math.max(a, 0.25);
+      if (clipF > 0.12) a = Math.min(a, 0.75); // große ausgefressene Flächen nicht grau ziehen
       a = Math.round(CM.clamp(a * mode.maxHl * k, 0, 1) * 4) / 4;
-      if (a > 0) {
+      // Highlights-Regler (sichtbar, von Hand änderbar → kräftiger). Felix: heißes Außenbild ≈ −50.
+      let hot = CM.clamp((sh99 - 0.86) / 0.10, 0, 1);
+      if (clipF > 0.003) hot = Math.max(hot, 0.85);
+      const hMax = (Number.isFinite(s.highlightsMax) ? s.highlightsMax : 70) * (s.mode === 'voll' ? 1.25 : 1);
+      const slider = -Math.min(100, Math.round((hot * hMax * k) / 5) * 5);
+      if (a > 0 || slider < 0) {
         const knee = Math.round(CM.clamp(diOf(subj) + 0.17, 0.45, 0.6) * 50) / 50;
-        hl = { knee, amount: a };
-        notes.push(`Highlights −${Math.round(a * 100)} % (Rolloff ab DI ${knee.toFixed(2)})`);
+        hl = { knee, amount: a, slider };
+        notes.push(`Highlights ${slider}${a > 0 ? ` (Ersatz-LUT −${Math.round(a * 100)} %)` : ''}`);
       }
     }
 

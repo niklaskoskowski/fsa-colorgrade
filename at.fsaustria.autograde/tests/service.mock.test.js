@@ -443,5 +443,19 @@ R.renderProxy = async (_p, _t, o) => {
   assert(r.items.find((x) => x.id === 'i2').corr.notes.some((n) => /Keyframes/.test(n)));
   assert(/AutoGrade_HL_/.test(items[1].graph.luts[2]), 'Ersatz: Highlights-LUT');
   console.log('✓ Regler über den Grade: Highlights + Temporal NR gesetzt, Rest byte-genau, Messung neutral, Keyframes → Ersatz-LUT');
+
+  // ---------- Standbilder: nie entrauschen ----------
+  img.gradeXml = makeGradeXml(TREE);
+  const tcBefore = timeline.tcLog.length;
+  await service.prepareAnalysis(['i6']);
+  assert(!timeline.tcLog.slice(tcBefore).includes('00:57:57:00'), `kein Rausch-Standbild für JPG: ${timeline.tcLog.slice(tcBefore)}`);
+  await service.prepareAnalysis(['i1']);
+  assert(timeline.tcLog.includes('00:57:37:00'), 'Gegenprobe: Video bekommt das Standbild');
+  await service.saveMeasurements([{ id: 'i6', m: { ...agg(normal), noise: { ok: true, luma: 4, chroma: 4, blocks: 30 } } }]);
+  r = await service.applyCorrections();
+  const i6 = r.items.find((x) => x.id === 'i6');
+  assert(!i6.flags.some((f) => f.code === 'noise' || f.code === 'nrApplied'), JSON.stringify(i6.flags));
+  assert(!D.nodeParams(D.readClipBody(img.gradeXml), 'NR', D.CT.MOTION) || D.nodeParams(D.readClipBody(img.gradeXml), 'NR', D.CT.MOTION)[D.ME.FRAMES].varint === 4, 'NR-Node des Bildes unverändert');
+  console.log('✓ Standbilder (JPG): kein Rauschen, kein NR');
   console.log('\nAlle Ablauftests bestanden.');
 })().catch((e) => { console.error(e); process.exit(1); });

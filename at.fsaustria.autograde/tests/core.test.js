@@ -317,4 +317,30 @@ t('Kameras: Bilder → sRGB, 8 Bit → Rec.709, alle Gruppen', () => {
   for (const x of ['C-Log2', 'RWG', 'Rec.709', 'sRGB', 'GoPro', 'S-Log3']) assert(g.includes(x));
 });
 
+t('Highlights-Regler: heißes Außenbild ≈ −50 (Felix), normales Bild 0', () => {
+  const W = 160, H = 90;
+  const run = (fn, strength = 0.8) => {
+    const d = new Uint8ClampedArray(W * H * 4);
+    for (let y = 0; y < H; y++) for (let x = 0; x < W; x++) {
+      const i = (y * W + x) * 4, v = fn(x / W, y / H);
+      d[i] = d[i + 1] = d[i + 2] = Math.round(v * 255); d[i + 3] = 255;
+    }
+    const agg = A.aggregateClip([0, 5, 10].map((f) => ({ frame: f, m: A.analyzeFrame(d, W, H, []) })), DEFAULT_SETTINGS);
+    return computeCorrections([{ id: 'a', camera: 'x', m: agg }], { ...DEFAULT_SETTINGS, strength, wbMode: 'neutral' }).get('a');
+  };
+  // Sonne, weiße Zelte/Shirts knapp am Clipping (wie Felix' Screenshot)
+  const hot = run((u, v) => (v < 0.3 ? 0.97 + 0.03 * u : 0.35 + 0.25 * u));
+  assert(hot.highlights && hot.highlights.slider <= -45 && hot.highlights.slider >= -60, JSON.stringify(hot.highlights));
+  const calm = run((u, v) => 0.25 + 0.4 * u * v);
+  assert(!calm.highlights || calm.highlights.slider === 0, JSON.stringify(calm.highlights));
+  const half = run((u, v) => (v < 0.3 ? 0.97 + 0.03 * u : 0.35 + 0.25 * u), 0.4);
+  assert(half.highlights.slider > hot.highlights.slider, 'Stärke skaliert den Regler');
+});
+
+t('Standbilder werden erkannt', () => {
+  const { isStillImage } = require('../lib/cameras');
+  assert(isStillImage('Sponsor.JPG') && isStillImage('x.png') && isStillImage('a.tiff'));
+  assert(!isStillImage('C0001.MP4') && !isStillImage('A001.R3D'));
+});
+
 console.log(`\n${passed} Tests bestanden.`);

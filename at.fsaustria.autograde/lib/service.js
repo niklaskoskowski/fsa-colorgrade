@@ -11,7 +11,7 @@ const fs = require('fs');
 const path = require('path');
 const R = require('./resolve');
 const store = require('./store');
-const { detectCamera, allGroups, bitDepthOf, DISPLAY_GROUPS, REC709_GROUP } = require('./cameras');
+const { detectCamera, allGroups, bitDepthOf, isStillImage, DISPLAY_GROUPS, REC709_GROUP } = require('./cameras');
 const { computeCorrections, assessClip, highlightCube, highlightFileName, IDENTITY_CDL } = require('./correction');
 const { ANALYSIS_VERSION } = require('./analyze');
 const Looks = require('./looks');
@@ -77,6 +77,7 @@ function flagsOf(st, settings, valid = true) {
   if (st.eightBit) flags.push({ code: 'eightBit', level: 'problem', text: `8 Bit – Rec.709 statt ${st.eightBit.logGroup || 'Log'} angenommen` });
   if (valid && st.m && st.m.ok) {
     for (const f of assessClip(st.m, settings)) {
+      if (f.code === 'noise' && isStillImage(st.fileName)) continue; // Standbilder nie entrauschen
       if (f.code === 'cst' && st.cstFallback) f.text = `Auch in Rec.709 auffällig: ${f.text.replace(/^CST unplausibel: /, '')} – Clip von Hand prüfen`;
       flags.push(f);
     }
@@ -197,7 +198,7 @@ async function grabNoiseStills(c, ready, settings) {
   try { fs.rmSync(STILL_DIR, { recursive: true, force: true }); } catch (_) { /* egal */ }
   store.ensureDir(STILL_DIR);
   const before = await R.tryCall(c.timeline, 'GetCurrentTimecode');
-  const list = ready.slice(0, settings.noiseMaxClips || 200);
+  const list = ready.filter((t) => !isStillImage(t.fileName || t.name)).slice(0, settings.noiseMaxClips || 200);
   let k = 0;
   try {
     for (const t of list) {
@@ -453,7 +454,7 @@ async function scan() {
     st.compact = compact;
     const flags = flagsOf(st, settings, st.fingerprint === info.fingerprint);
     const status = statusOf(st, info, flags);
-    live.set(it.id, { ...it, nodes: nm, info, status });
+    live.set(it.id, { ...it, fileName, nodes: nm, info, status });
     out.push(publicItem(it.id, st, status, it, flags));
   }
   if (missing.size) warnings.push(`Color Groups fehlen im Projekt: ${[...missing].join(', ')} – „Auto-Setup“ legt sie an und befüllt Pre-/Post-Clip.`);
@@ -652,7 +653,7 @@ async function applyCorrections(opts = {}) {
   const corr = computeCorrections(clips, settings);
   const idLut = ensureLut(settings, 'identity', 0);
   try {
-    if (writeHighlightLuts(settings, [...corr.values()].map((r) => r.highlights))) await R.tryCall(c.project, 'RefreshLUTList');
+    if (writeHighlightLuts(settings, [...corr.values()].map((r) => (r.highlights && r.highlights.amount > 0 ? r.highlights : null)))) await R.tryCall(c.project, 'RefreshLUTList');
   } catch (e) {
     throw new Error(`LUT-Ordner nicht beschreibbar (${settings.lutDir}). setup.sh ausführen. ${e.message}`);
   }
@@ -679,13 +680,13 @@ async function applyCorrections(opts = {}) {
       if (!t.info.hasTemplate || !r) continue;
       const st = state.items[cl.id];
       const notes = [...r.notes];
-      const noiseFlag = assessClip(st.m, settings).find((f) => f.code === 'noise');
+      const noiseFlag = isStillImage(st.fileName) ? null : assessClip(st.m, settings).find((f) => f.code === 'noise');
       const noisy = !!noiseFlag;
       // Regler direkt im Grade: Highlights (EXP) und Temporal NR (NR) – geht das nicht, greifen LUT bzw. NR-Vorlage
       let sliderHl = false, sliderNr = false;
       if (useSliders && !t.info.compact) {
         const edits = [];
-        const hlVal = r.highlights ? DRX.highlightsSlider(r.highlights.amount, settings.sliderCalib) : 0;
+        const hlVal = r.highlights ? r.highlights.slider : 0;
         if (hlVal !== ((st.slider && st.slider.highlights) || 0)) {
           edits.push({ label: label(settings, 'exp'), type: DRX.CT.PRIMARY, set: { [DRX.P.HIGHLIGHTS]: hlVal || null } });
         }
@@ -719,12 +720,13 @@ async function applyCorrections(opts = {}) {
       if (t.info.compact) ok = !!(await R.setCDL(t.item, 1, r.cdl.compact));
       else for (const key of AUTO_KEYS) ok = !!(await R.setCDL(t.item, nodeIdx(t, settings, key), r.cdl[key])) && ok;
       // Highlights: Regler (oben) oder Ersatz-LUT; eine eigene LUT wird entfernt, sobald der Regler greift
-      const hlRes = await setHighlightLut(t.nodes.graph, t.info.compact ? 1 : nodeIdx(t, settings, 'exp'), sliderHl ? null : r.highlights, settings, idLut);
-      if (r.highlights && !sliderHl && hlRes !== 'gesetzt') notes.push(`Highlights-LUT nicht gesetzt (${hlRes})`);
+      const lutHl = !sliderHl && r.highlights && r.highlights.amount > 0 ? r.highlights : null;
+      const hlRes = await setHighlightLut(t.nodes.graph, t.info.compact ? 1 : nodeIdx(t, settings, 'exp'), lutHl, settings, idLut);
+      if (lutHl && hlRes !== 'gesetzt') notes.push(`Highlights-LUT nicht gesetzt (${hlRes})`);
       st.corr = {
         exposureStops: r.exposureStops, shadowStops: r.shadowStops, highlightStops: r.highlightStops,
         contrast: r.contrast, pivot: r.pivot, power: r.power, wbGains: r.wbGains, saturation: r.saturation,
-        highlights: r.highlights && (sliderHl || hlRes === 'gesetzt') ? { ...r.highlights, via: sliderHl ? 'regler' : 'lut', slider: sliderHl ? st.slider.highlights : null } : null,
+        highlights: r.highlights && ((sliderHl && r.highlights.slider) || (lutHl && hlRes === 'gesetzt')) ? { ...r.highlights, via: sliderHl ? 'regler' : 'lut', slider: sliderHl ? st.slider.highlights : null } : null,
         notes: ok ? notes : [...notes, 'CDL konnte nicht gesetzt werden'], ok,
       };
       const flags = flagsOf(st, settings);

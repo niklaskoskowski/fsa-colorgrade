@@ -602,7 +602,7 @@ function bind() {
     const v = el.type === 'checkbox' ? el.checked : Number(el.value);
     if (el.type !== 'checkbox' && !Number.isFinite(v)) return;
     const recompute = ['exposureTarget', 'blackTarget', 'highlightTarget', 'deadbandStops', 'wbNeutralBlend', 'skinWeight', 'satMatch', 'satTarget',
-      'highlightRolloff', 'cstNeonFrac', 'cstColorClipFrac', 'cstCastLog2', 'noiseLuma', 'noiseChroma', 'cstFallback'].includes(el.dataset.key);
+      'highlightRolloff', 'highlightsMax', 'cstNeonFrac', 'cstColorClipFrac', 'cstCastLog2', 'noiseLuma', 'noiseChroma', 'cstFallback'].includes(el.dataset.key);
     saveSettings({ [el.dataset.key]: v }, recompute);
   }));
   $('#btnProfilesSave').addEventListener('click', async () => {

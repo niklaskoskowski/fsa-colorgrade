@@ -12,6 +12,10 @@ const fs = require('fs');
 const path = require('path');
 
 // group = Name der Color Group nach FSA-Doku (Pre-Clip CAM>DWG, Post-Clip DWG>709)
+// Standbilder (Felix: immer sRGB, nie entrauschen)
+const IMAGE_EXT = /\.(jpe?g|png|tiff?|heic|heif|webp|bmp|gif|psd|tga|dpx|exr)$/i;
+const isStillImage = (fileName) => IMAGE_EXT.test(String(fileName || ''));
+
 const DEFAULT_PROFILES = [
   // Felix: Bilder (JPG, PNG, …) sind immer sRGB
   { id: 'image', label: 'Bild / Grafik (sRGB)', group: 'sRGB', match: { ext: '^(jpe?g|png|tiff?|heic|heif|webp|bmp|gif|psd|tga)$' },
@@ -157,4 +161,4 @@ function detectRaw(info, profiles) {
   return { profile: null, sonyXml };
 }
 
-module.exports = { DEFAULT_PROFILES, REC709_GROUP, DISPLAY_GROUPS, allGroups, bitDepthOf, detectCamera, readSonyXml };
+module.exports = { IMAGE_EXT, isStillImage, DEFAULT_PROFILES, REC709_GROUP, DISPLAY_GROUPS, allGroups, bitDepthOf, detectCamera, readSonyXml };

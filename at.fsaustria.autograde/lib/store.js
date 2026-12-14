@@ -34,7 +34,8 @@ const DEFAULT_SETTINGS = {
   skinWeight: 0.5,
   satMatch: true,
   satTarget: 0.13, // Ziel-Chroma (75. Perzentil bunter Bildteile, Display)
-  highlightRolloff: true, // EXP: weicher Highlight-Rolloff per 1D-LUT, wenn Lichter überstrahlen
+  highlightRolloff: true, // EXP: Highlights-Regler (bzw. Ersatz-LUT), wenn Lichter überstrahlen
+  highlightsMax: 70, // Highlights-Regler bei voll überstrahlten Lichtern und Stärke 100 % (Felix: heißes Außenbild ≈ −50)
   // Sicherheitsebene CST: unplausible Bilder markieren und erst einmal in die Rec.709-Gruppe legen
   cstFallback: true,
   cstNeonFrac: 0.15,
