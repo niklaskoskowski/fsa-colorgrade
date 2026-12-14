@@ -13,6 +13,9 @@ const path = require('path');
 
 // group = Name der Color Group nach FSA-Doku (Pre-Clip CAM>DWG, Post-Clip DWG>709)
 const DEFAULT_PROFILES = [
+  // Felix: Bilder (JPG, PNG, …) sind immer sRGB
+  { id: 'image', label: 'Bild / Grafik (sRGB)', group: 'sRGB', match: { ext: '^(jpe?g|png|tiff?|heic|heif|webp|bmp|gif|psd|tga)$' },
+    inputColorSpace: 'sRGB', inputGamma: 'sRGB', still: true },
   { id: 'red', label: 'RED (R3D – V-Raptor X, Komodo)', group: 'RWG', match: { ext: '^r3d$' }, raw: true },
   { id: 'sony_xocn', label: 'Sony FX5 (X-OCN RAW)', group: 'S-Log3', match: { codec: 'x-?ocn' }, raw: true },
   { id: 'canon_raw', label: 'Canon Cinema RAW Light', group: 'C-Log2', match: { ext: '^crm$' }, raw: true },
@@ -49,6 +52,31 @@ const DEFAULT_PROFILES = [
   { id: 'rec709', label: 'Rec.709 (kein Log)', group: 'Rec.709', match: {}, inputColorSpace: 'Rec.709', inputGamma: 'Gamma 2.4', manualOnly: true },
   { id: 'srgb', label: 'sRGB (Grafik, Screenrecording)', group: 'sRGB', match: {}, inputColorSpace: 'sRGB', inputGamma: 'sRGB', manualOnly: true },
 ];
+
+/** Gruppen ohne Log-Kurve: dort ist 8 Bit normal. */
+const DISPLAY_GROUPS = ['rec.709', 'srgb'];
+const REC709_GROUP = 'Rec.709';
+
+/** Alle Color Groups, die Auto-Setup immer anlegt – auch für Kameras, die (noch) nicht in der Timeline sind. */
+function allGroups(profiles) {
+  const out = [];
+  for (const p of profiles || DEFAULT_PROFILES) {
+    if (p.group && !out.some((g) => g.toLowerCase() === p.group.toLowerCase())) out.push(p.group);
+  }
+  for (const g of ['S-Log3', REC709_GROUP, 'sRGB']) if (!out.some((x) => x.toLowerCase() === g.toLowerCase())) out.push(g);
+  return out;
+}
+
+/** Bittiefe aus Clip-Attributen/Metadaten („10“, „8 bit“, „10-bit 4:2:2“ …). null = unbekannt. */
+function bitDepthOf(props, meta) {
+  for (const src of [props || {}, meta || {}]) {
+    for (const k of ['Bit Depth', 'Video Bit Depth', 'BitDepth']) {
+      const m = /(\d{1,2})/.exec(String(src[k] || ''));
+      if (m) return Number(m[1]);
+    }
+  }
+  return null;
+}
 
 /** Liest das Sony-XML (C0001M01.XML) neben einer XAVC-Datei. */
 function readSonyXml(filePath) {
@@ -87,6 +115,19 @@ function test(re, value) {
  * @param {Array} profiles
  */
 function detectCamera(info, profiles) {
+  const det = detectRaw(info, profiles);
+  // Felix: 8 Bit ist selten ein Log-Profil → Rec.709-Gruppe, Clip wird markiert
+  if (info.bitDepth && info.bitDepth <= 8 && det.group && !DISPLAY_GROUPS.includes(det.group.toLowerCase()) && !(det.profile && det.profile.raw)) {
+    return { ...det, logGroup: det.group, group: REC709_GROUP, inputColorSpace: 'Rec.709', inputGamma: 'Gamma 2.4', eightBit: true };
+  }
+  if (!det.profile && info.bitDepth && info.bitDepth <= 8) {
+    const p = (profiles || []).find((x) => x.id === 'rec709');
+    if (p) return { profile: p, group: p.group, inputColorSpace: p.inputColorSpace, inputGamma: p.inputGamma, source: '8 Bit', eightBit: true, unknownCamera: true };
+  }
+  return det;
+}
+
+function detectRaw(info, profiles) {
   const ext = path.extname(info.fileName || '').slice(1);
   const sonyXml = /\.(mp4|mxf)$/i.test(info.fileName || '') ? readSonyXml(info.filePath || '') : null;
   const camera = [info.camera, sonyXml && sonyXml.model].filter(Boolean).join(' ');
@@ -116,4 +157,4 @@ function detectCamera(info, profiles) {
   return { profile: null, sonyXml };
 }
 
-module.exports = { DEFAULT_PROFILES, detectCamera, readSonyXml };
+module.exports = { DEFAULT_PROFILES, REC709_GROUP, DISPLAY_GROUPS, allGroups, bitDepthOf, detectCamera, readSonyXml };

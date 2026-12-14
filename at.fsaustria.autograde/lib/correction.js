@@ -7,6 +7,8 @@
  *   CONTRAST  Slope + Offset (+Power)→ Kontrast um Pivot; mit Power zusätzlich Tiefen/Lichter getrennt
  *   SAT       Slope (HSV, nur Kanal 2) oder CDL-Saturation → Sättigung
  * EXP, CONTRAST und SAT bekommen auf allen Kanälen denselben Wert – keine Farbverschiebung.
+ * Zusätzlich im EXP-Node: 1D-LUT mit weichem Highlight-Rolloff (Ersatz für den Highlights-Regler,
+ * den die API nicht erreicht), nur wenn Lichter überstrahlen.
  */
 'use strict';
 const CM = require('./colormath');
@@ -14,11 +16,70 @@ const { wbLogs } = require('./analyze');
 
 const MODES = {
   konservativ: { maxExp: 1.0, deadband: 0.2, maxLift: 0.8, maxCrush: 2.0, maxRoll: 1.5, maxBoost: 0.7,
-    maxWb: 0.3, satMin: 0.92, satMax: 1.08, skinMaxDeg: 10, cMin: 0.8, cMax: 1.45 },
+    maxWb: 0.3, satMin: 0.88, satMax: 1.25, skinMaxDeg: 10, cMin: 0.8, cMax: 1.45, maxHl: 0.5 },
   voll: { maxExp: 2.5, deadband: 0.1, maxLift: 1.5, maxCrush: 3.0, maxRoll: 2.5, maxBoost: 1.2,
-    maxWb: 0.8, satMin: 0.85, satMax: 1.15, skinMaxDeg: 20, cMin: 0.7, cMax: 1.8 },
+    maxWb: 0.8, satMin: 0.8, satMax: 1.4, skinMaxDeg: 20, cMin: 0.7, cMax: 1.8, maxHl: 1 },
 };
 const DEFAULT_TARGETS = { exposureTarget: 0.42, blackTarget: 0.035, highlightTarget: 0.93 };
+// Sättigung: Ziel für das 75. Perzentil der Chroma (YCbCr, Display) bunter Bildteile
+const SAT = { target: 0.13, absWeight: 0.6, neonCap: 0.42, skinCap: 0.16 };
+
+// ---------- Highlight-Rolloff (EXP-Node, 1D-LUT in DaVinci Intermediate) ----------
+/** y = k + (x−k) / (1 + s·(x−k)) über dem Knie: stetig, Steigung 1 am Knie, monoton. */
+function highlightCurve(knee, amount) {
+  const sk = 10 * amount;
+  return (x) => (x <= knee ? x : knee + (x - knee) / (1 + sk * (x - knee)));
+}
+function highlightCube(knee, amount, size = 1024) {
+  const f = highlightCurve(knee, amount);
+  const lines = [`TITLE "AutoGrade Highlights knee ${knee.toFixed(2)} amount ${amount.toFixed(2)}"`, `LUT_1D_SIZE ${size}`, 'LUT_1D_INPUT_RANGE 0.0 1.0'];
+  for (let i = 0; i < size; i++) { const v = f(i / (size - 1)).toFixed(6); lines.push(`${v} ${v} ${v}`); }
+  return `${lines.join('\n')}\n`;
+}
+const highlightFileName = (hl) => `AutoGrade_HL_k${Math.round(hl.knee * 100)}_a${Math.round(hl.amount * 100)}.cube`;
+
+// ---------- Prüfungen ----------
+const CHECK_DEFAULTS = { cstNeonFrac: 0.15, cstColorClipFrac: 0.08, cstCastLog2: 1.0, noiseLuma: 1.5, noiseChroma: 2.0 };
+
+/** Empfehlung Temporal NR (Motion Effects): Better, 3 Frames, Threshold eher zu niedrig. */
+function nrRecommendation(noise) {
+  return {
+    frames: 3, moEst: 'Better',
+    luma: Math.round(CM.clamp(noise.luma * 2.5, 2, 15)),
+    chroma: Math.round(CM.clamp(noise.chroma * 3, 3, 20)),
+  };
+}
+
+/**
+ * Plausibilität eines Clips. Liefert Flags { code, level: 'problem'|'info', text }.
+ * cst: Farbraum passt nicht (Neon-Sättigung, Farbclipping, extremer Farbstich) – typisch für Rec.709/8-Bit-Material
+ * im Log-CST. Felix: dann erst einmal Rec.709-Gruppe.
+ */
+function assessClip(m, s = {}) {
+  const T = { ...CHECK_DEFAULTS };
+  for (const key of Object.keys(CHECK_DEFAULTS)) if (Number.isFinite(s[key])) T[key] = s[key];
+  const flags = [];
+  if (!m || !m.ok) return flags;
+  const why = [];
+  if (m.neonFrac > T.cstNeonFrac) why.push(`${Math.round(m.neonFrac * 100)} % Neon-Sättigung`);
+  if (m.colorClipFrac > T.cstColorClipFrac) why.push(`${Math.round(m.colorClipFrac * 100)} % Farbclipping`);
+  if (m.neonFrac > T.cstNeonFrac / 2 && m.colorClipFrac > T.cstColorClipFrac / 2 && !why.length) why.push('Sättigung und Farbclipping hoch');
+  const mn = m.zones && m.zones.mid ? m.zones.mid.rgb : m.neutral;
+  if (mn) {
+    const [lr, lb] = wbLogs(mn);
+    const cast = Math.hypot(lr, lb);
+    if (cast > T.cstCastLog2) why.push(`extremer Farbstich (${cast.toFixed(1)} Blenden)`);
+  }
+  if (why.length) flags.push({ code: 'cst', level: 'problem', text: `CST unplausibel: ${why.join(', ')}` });
+  if (m.noise && m.noise.ok && (m.noise.luma >= T.noiseLuma || m.noise.chroma >= T.noiseChroma)) {
+    const r = nrRecommendation(m.noise);
+    flags.push({ code: 'noise', level: 'problem', rec: r,
+      text: `Rauschen (σ ${m.noise.luma.toFixed(1)} / ${m.noise.chroma.toFixed(1)}) – NR: Motion Effects, ${r.moEst}, ${r.frames} Frames, Luma ${r.luma}, Chroma ${r.chroma}` });
+  }
+  if (m.dynamic) flags.push({ code: 'dynamic', level: 'problem', text: `Lichtsprung ${m.expRange.toFixed(1)} EV – EXP keyframen` });
+  if (m.drifting) flags.push({ code: 'drift', level: 'problem', text: `WB wandert (${m.wbDrift.toFixed(2)}) – BAL keyframen` });
+  return flags;
+}
 const IDENTITY_CDL = { Slope: '1 1 1', Offset: '0 0 0', Power: '1 1 1', Saturation: '1' };
 
 function normalizeGains(g) {
@@ -99,11 +160,12 @@ function computeCorrections(clips, s) {
     target = [CM.lerp(CM.median(logs.map((l) => l[0])), 0, blend), CM.lerp(CM.median(logs.map((l) => l[1])), 0, blend)];
   }
 
+  const satOf = (m) => (Number.isFinite(m.chP75) ? m.chP75 : m.sat);
   const satByCam = new Map();
   for (const c of usable) {
-    if (!Number.isFinite(c.m.sat) || c.m.drifting) continue;
+    if (!Number.isFinite(satOf(c.m)) || c.m.drifting) continue;
     if (!satByCam.has(c.camera)) satByCam.set(c.camera, []);
-    satByCam.get(c.camera).push(c.m.sat);
+    satByCam.get(c.camera).push(satOf(c.m));
   }
   const camSat = new Map([...satByCam].map(([key, v]) => [key, CM.median(v)]));
   const satTarget = CM.median([...camSat.values()]);
@@ -159,10 +221,41 @@ function computeCorrections(clips, s) {
     }
     g = g.map((v) => CM.clamp(v, -mode.maxWb, mode.maxWb) * k);
 
-    // SAT – Kameraabgleich
+    // SAT – absolutes Ziel (bunte Bildteile) + Kameraabgleich. Kontrast-Slope hebt die Chroma bereits mit an.
     let sat = 1;
-    if (s.satMatch && camSat.has(c.camera) && Number.isFinite(satTarget) && camSat.get(c.camera) > 0.005) {
-      sat = 1 + (CM.clamp(satTarget / camSat.get(c.camera), mode.satMin, mode.satMax) - 1) * k;
+    const ch = satOf(m);
+    const satT = Number.isFinite(s.satTarget) ? s.satTarget : SAT.target;
+    if (Number.isFinite(ch) && ch > 0.01) {
+      const pred = ch * con.slope;
+      let gAbs = Math.pow(CM.clamp(satT / pred, mode.satMin, mode.satMax), SAT.absWeight);
+      if (m.grayWorld) gAbs = Math.min(gAbs, 1.05); // kaum Neutralflächen: oft ohnehin bunt/unsicher
+      let gCam = 1;
+      if (s.satMatch && camSat.has(c.camera) && Number.isFinite(satTarget) && camSat.get(c.camera) > 0.005) {
+        gCam = Math.pow(CM.clamp(satTarget / camSat.get(c.camera), 0.9, 1.1), 0.5);
+      }
+      sat = gAbs * gCam;
+      // Grenzen: keine Neonfarben, Haut nicht übersättigen
+      if (Number.isFinite(m.chP95) && m.chP95 * con.slope * sat > SAT.neonCap) { sat = Math.max(SAT.neonCap / (m.chP95 * con.slope), mode.satMin); notes.push('Sättigung begrenzt (Neon)'); }
+      if (m.skin && m.skin.mag * con.slope * sat > SAT.skinCap) { sat = Math.max(Math.min(sat, SAT.skinCap / (m.skin.mag * con.slope)), mode.satMin); notes.push('Sättigung begrenzt (Haut)'); }
+      sat = CM.clamp(1 + (CM.clamp(sat, mode.satMin, mode.satMax) - 1) * k, mode.satMin, mode.satMax);
+      if (sat > 1.03) notes.push(`Sättigung +${Math.round((sat - 1) * 100)} %`);
+      else if (sat < 0.97) notes.push(`Sättigung −${Math.round((1 - sat) * 100)} %`);
+    }
+
+    // EXP-Highlights: weicher Rolloff, wenn die Lichter nach der Belichtung überstrahlen
+    let hl = null;
+    if (s.highlightRolloff !== false) {
+      const p99 = m.p99 != null ? m.p99 : p98;
+      const sh99 = shifted(p99, dm * k);
+      let a = CM.clamp((sh99 - 0.94) / 0.05, 0, 1);
+      if ((m.clipFrac || 0) > 0.003) a = Math.max(a, 0.25);
+      if ((m.clipFrac || 0) > 0.12) a = Math.min(a, 0.75); // große ausgefressene Flächen nicht grau ziehen
+      a = Math.round(CM.clamp(a * mode.maxHl * k, 0, 1) * 4) / 4;
+      if (a > 0) {
+        const knee = Math.round(CM.clamp(diOf(subj) + 0.17, 0.45, 0.6) * 50) / 50;
+        hl = { knee, amount: a };
+        notes.push(`Highlights −${Math.round(a * 100)} % (Rolloff ab DI ${knee.toFixed(2)})`);
+      }
     }
 
     const f = (v) => (Math.abs(v) < 5e-7 ? 0 : v).toFixed(6);
@@ -174,6 +267,7 @@ function computeCorrections(clips, s) {
       contrast: +con.slope.toFixed(3), pivot: +con.pivot.toFixed(3), power: +con.power.toFixed(3),
       wbGains: g.map((v) => +v.toFixed(4)),
       saturation: +sat.toFixed(4),
+      highlights: hl,
       notes, num,
       cdl: {
         exp: { ...IDENTITY_CDL, Offset: tri(num.expOffset) },
@@ -192,4 +286,7 @@ function computeCorrections(clips, s) {
   return out;
 }
 
-module.exports = { MODES, DEFAULT_TARGETS, IDENTITY_CDL, computeCorrections, skinGains, normalizeGains, fitContrast, applyToDI };
+module.exports = {
+  MODES, DEFAULT_TARGETS, IDENTITY_CDL, CHECK_DEFAULTS, computeCorrections, skinGains, normalizeGains, fitContrast, applyToDI,
+  assessClip, nrRecommendation, highlightCurve, highlightCube, highlightFileName,
+};

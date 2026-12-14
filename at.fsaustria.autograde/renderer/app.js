@@ -7,10 +7,16 @@ const $ = (s, el = document) => el.querySelector(s);
 const $$ = (s, el = document) => [...el.querySelectorAll(s)];
 
 const STATUS = {
-  ok: 'OK', dynamic: 'Lichtsprung', drift: 'WB-Drift', unknown: 'Kamera?', nogroup: 'Gruppe fehlt', notemplate: 'Kein Template',
+  ok: 'OK', check: 'Prüfen', dynamic: 'Lichtsprung', drift: 'WB-Drift', unknown: 'Kamera?', nogroup: 'Gruppe fehlt', notemplate: 'Kein Template',
   pending: 'Offen', locked: 'Gesperrt', error: 'Fehler',
 };
-const FILTERS = ['all', 'pending', 'ok', 'dynamic', 'drift', 'unknown', 'nogroup', 'notemplate', 'locked', 'error'];
+const FILTERS = ['all', 'problems', 'pending', 'ok', 'check', 'dynamic', 'drift', 'unknown', 'nogroup', 'notemplate', 'locked', 'error'];
+const FLAG_LABEL = {
+  cst: 'CST unplausibel', cstFallback: 'Rec.709-Fallback', eightBit: '8 Bit', noise: 'Rauschen',
+  dynamic: 'Lichtsprung', drift: 'WB-Drift', highlights: 'Highlights', nrApplied: 'NR gesetzt',
+};
+const PROBLEM_STATUS = ['check', 'dynamic', 'drift', 'unknown', 'nogroup', 'error'];
+const isProblem = (it) => PROBLEM_STATUS.includes(it.status) || (it.flags || []).some((f) => f.level === 'problem');
 
 const app = {
   data: null,
@@ -96,27 +102,69 @@ function setData(d) {
   w.hidden = !d.warnings.length;
   w.innerHTML = d.warnings.map((x) => `<div>⚠ ${esc(x)}</div>`).join('');
   $('#tplStatus').textContent = d.templatePath ? `Vorlage: ${d.templatePath.split('/').pop()}` : 'Keine Vorlage – unberührte Clips werden im Kompaktmodus korrigiert (eine CDL in Node 1).';
-  $('#btnSetup').classList.toggle('primary', !!(d.missingGroups && d.missingGroups.length));
-  $('#btnSetup').classList.toggle('ghost', !(d.missingGroups && d.missingGroups.length));
+  $('#nrTplStatus').textContent = d.nrTemplatePath ? `NR-Vorlage: ${d.nrTemplatePath.split('/').pop()}` : 'Keine NR-Vorlage – verrauschte Clips bekommen nur Marker mit Empfehlung.';
+  renderGuide(d);
   renderList();
   renderPreviewStrip();
+}
+
+// ---------------- Geführter Ablauf ----------------
+
+function renderGuide(d) {
+  const items = d.items || [];
+  const groupsMode = d.pipeline === 'groups';
+  const absent = groupsMode ? (d.absentGroups || []) : [];
+  const setupDone = !absent.length && !(d.missingGroups || []).length;
+  const pending = items.filter((x) => x.status === 'pending' || x.status === 'notemplate').length;
+  const analyzed = items.filter((x) => x.m && x.m.ok).length;
+  const problems = items.filter(isProblem);
+  const analyzeDone = items.length > 0 && pending === 0 && analyzed > 0;
+
+  $('#state1').innerHTML = !groupsMode
+    ? 'Pipeline RCM – keine Color Groups nötig. Projektwerte unter <b>Diagnose</b> prüfen.'
+    : setupDone
+      ? `✓ Alle Color Groups vorhanden. Node-Baum: <b>${d.templatePath ? esc(d.templatePath.split('/').pop()) : 'keiner – Kompaktmodus'}</b>.`
+      : `<b>${absent.length || (d.missingGroups || []).length} Color Groups fehlen</b> (${esc([...new Set([...(d.missingGroups || []), ...absent])].slice(0, 6).join(', '))}${absent.length > 6 ? ' …' : ''}).`;
+  $('#state2').innerHTML = !items.length ? 'Keine Clips in der Timeline.'
+    : pending ? `<b>${pending} Clips offen</b> · ${analyzed} schon gemessen.` : `✓ Alle ${analyzed} Clips gemessen und korrigiert.`;
+  const byFlag = {};
+  for (const it of problems) {
+    const codes = (it.flags || []).filter((f) => f.level === 'problem').map((f) => f.code);
+    if (!codes.length) codes.push(it.status);
+    for (const c of new Set(codes)) byFlag[c] = (byFlag[c] || 0) + 1;
+  }
+  $('#state3').innerHTML = !analyzed ? '<span class="muted">Erst nach der Analyse.</span>'
+    : problems.length ? `<div class="probs">${Object.entries(byFlag).map(([c, n]) =>
+      `<span class="prob"><i class="${FLAG_LABEL[c] ? `f-${c}` : `s-${c}`}"></i>${n}× ${esc(FLAG_LABEL[c] || STATUS[c] || c)}</span>`).join('')}</div>`
+      : '✓ Keine Auffälligkeiten.';
+  $('#btnShowProblems').disabled = !problems.length || app.busy;
+
+  const done = [groupsMode ? setupDone : true, analyzeDone, analyzed > 0 && !problems.length, false];
+  const active = done.findIndex((x) => !x);
+  [1, 2, 3, 4].forEach((n, i) => {
+    const el = $(`#step${n}`);
+    el.classList.toggle('done', done[i]);
+    el.classList.toggle('active', i === active);
+  });
+  $('#btnSetup').className = active === 0 ? 'primary' : 'ghost';
+  $('#btnAnalyzeNew').className = active === 1 || pending ? 'primary' : 'ghost';
 }
 
 // ---------------- Clipliste ----------------
 
 function counts() {
   const c = Object.fromEntries(FILTERS.map((f) => [f, 0]));
-  for (const it of app.data?.items || []) { c.all++; c[it.status] = (c[it.status] || 0) + 1; }
+  for (const it of app.data?.items || []) { c.all++; c[it.status] = (c[it.status] || 0) + 1; if (isProblem(it)) c.problems++; }
   return c;
 }
 
 function renderFilters() {
   const c = counts();
-  const label = { all: 'Alle', ...STATUS };
+  const label = { all: 'Alle', problems: '⚠ Probleme', ...STATUS };
   $('#filters').innerHTML = FILTERS.filter((f) => f === 'all' || c[f])
-    .map((f) => `<button class="chip ${app.filter === f ? 'active' : ''}" data-f="${f}">${f === 'all' ? '' : `<i class="s-${f}"></i>`}${label[f]} ${c[f]}</button>`)
+    .map((f) => `<button class="chip ${app.filter === f ? 'active' : ''}" data-f="${f}">${f === 'all' || f === 'problems' ? '' : `<i class="s-${f}"></i>`}${label[f]} ${c[f]}</button>`)
     .join('');
-  $('#cntPending').textContent = c.pending;
+  $('#cntPending').textContent = c.pending + (c.notemplate || 0);
 }
 
 function wbSwatch(g) {
@@ -136,22 +184,19 @@ function profileOptions(it) {
 
 function renderList() {
   renderFilters();
-  const items = (app.data?.items || []).filter((x) => app.filter === 'all' || x.status === app.filter);
+  const items = (app.data?.items || []).filter((x) => app.filter === 'all' || (app.filter === 'problems' ? isProblem(x) : x.status === app.filter));
   $('#empty').hidden = !!items.length;
   $('#list').innerHTML = items.map((it) => {
     const m = it.m, c = it.corr;
     const skin = m && m.skin ? `${m.skin.angle.toFixed(0)}°` : '–';
-    const notes = [
-      c?.notes?.join(' · '),
-      m && m.dynamic ? `Belichtung schwankt ${m.expRange.toFixed(1)} EV` : '',
-      m && m.drifting ? `WB-Drift ${m.wbDrift.toFixed(2)}` : '',
-      m && !m.ok ? m.reason : '',
-    ].filter(Boolean).join(' · ');
+    const notes = [c?.notes?.join(' · '), m && !m.ok ? m.reason : ''].filter(Boolean).join(' · ');
+    const flags = (it.flags || []).map((f) => `<span class="flag ${f.level}" title="${esc(f.text)}"><i class="f-${f.code}"></i><span>${esc(f.level === 'problem' ? f.text : FLAG_LABEL[f.code] || f.text)}</span></span>`).join('');
     return `<div class="row-clip ${app.selected === it.id ? 'sel' : ''}" data-id="${esc(it.id)}">
       <div class="thumb" style="${it.thumb ? `background-image:url('${it.thumb}')` : ''}"><span>V${it.track}</span></div>
       <div class="info">
         <div class="name" title="${esc(it.fileName)}">${esc(it.name)}</div>
         <div class="sub"><select data-act="camera" title="Kamera / Eingangsfarbraum">${profileOptions(it)}</select></div>
+        ${flags ? `<div class="flags">${flags}</div>` : ''}
         ${notes ? `<div class="notes" title="${esc(notes)}">${esc(notes)}</div>` : ''}
       </div>
       <div class="num tonal">${c && c.contrast != null ? `
@@ -200,9 +245,35 @@ function seek(video, t) {
   });
 }
 
-async function analyze(ids) {
+function loadImage(url) {
+  return new Promise((res, rej) => { const i = new Image(); i.onload = () => res(i); i.onerror = () => rej(new Error('Standbild nicht lesbar')); i.src = url; });
+}
+
+/** Rauschen auf dem Standbild in voller Auflösung, Mitte max. 1920×1080 (kein Skalieren – das würde Rauschen glätten). */
+async function measureStillNoise(url) {
+  const img = await loadImage(url);
+  const w = Math.min(img.naturalWidth, 1920), h = Math.min(img.naturalHeight, 1080);
+  const cv = document.createElement('canvas');
+  cv.width = w; cv.height = h;
+  const ctx = cv.getContext('2d', { willReadFrequently: true });
+  ctx.drawImage(img, (img.naturalWidth - w) / 2, (img.naturalHeight - h) / 2, w, h, 0, 0, w, h);
+  return Analyze.measureNoise(ctx.getImageData(0, 0, w, h).data, w, h);
+}
+
+/** Korrekturen anwenden; Clips mit unplausiblem CST liegen danach in Rec.709 und werden einmal neu gemessen. */
+async function applyAndFollow(label = 'Berechne Korrekturen …') {
+  let again = [];
+  await task(label, async () => { const r = await api('applyCorrections', {}); setData(r); again = r.reanalyze || []; });
+  if (again.length) {
+    toast(`${again.length} Clip(s): CST unplausibel → Gruppe Rec.709, messe neu …`);
+    await analyze(again, 1);
+  }
+}
+
+async function analyze(ids, round = 0) {
   if (!ids.length) { toast('Nichts zu analysieren.'); return; }
   app.cancelled = false;
+  let again = [];
   await task('Bereite Analyse vor …', async () => {
     const prep = await api('prepareAnalysis', ids);
     if (prep.skipped?.length) toast(`${prep.skipped.length} Clip(s) ohne Template übersprungen – Template in den Einstellungen anlegen.`, true);
@@ -260,21 +331,30 @@ async function analyze(ids) {
           }
         }
         const m = Analyze.aggregateClip(samples, prep.settings);
+        if (m.ok && prep.stills && prep.stills[clip.id]) {
+          try { m.noise = await measureStillNoise(prep.stills[clip.id]); } catch (e) { log(`${clip.name}: ${e.message}`); }
+        }
         batch.push({ id: clip.id, m, thumb });
         k++;
         if (batch.length >= 10) await api('saveMeasurements', batch.splice(0));
       }
       if (batch.length) await api('saveMeasurements', batch);
       setProgress(1, 1, 'Wende Korrekturen an …');
-      setData(await api('applyCorrections', {}));
+      const r = await api('applyCorrections', {});
+      setData(r);
+      again = round === 0 ? (r.reanalyze || []) : [];
       const c = counts();
-      toast(`Fertig: ${prep.clips.length} Clips analysiert · ${c.ok} OK · ${c.dynamic} Lichtsprung · ${c.drift} WB-Drift.`);
+      toast(`Fertig: ${prep.clips.length} Clips analysiert · ${c.ok} OK · ${c.problems} zu prüfen.`);
     } finally {
       video.removeAttribute('src');
       video.load();
       URL.revokeObjectURL(url);
     }
   });
+  if (again.length) {
+    toast(`${again.length} Clip(s): CST unplausibel → Gruppe Rec.709, messe neu …`);
+    await analyze(again, round + 1);
+  }
 }
 
 // ---------------- Look ----------------
@@ -345,9 +425,7 @@ function fillSettings() {
 
 async function saveSettings(patch, recompute = false) {
   app.settings = await api('saveSettings', patch);
-  if (recompute && app.data?.items.some((x) => x.m && x.m.ok)) {
-    await task('Berechne Korrekturen neu …', async () => setData(await api('applyCorrections', {})));
-  }
+  if (recompute && app.data?.items.some((x) => x.m && x.m.ok)) await applyAndFollow('Berechne Korrekturen neu …');
 }
 
 // ---------------- Diagnose ----------------
@@ -379,7 +457,13 @@ function bind() {
     await task('Setze Analyse zurück …', async () => setData(await api('forgetAnalysis', ids)));
     await analyze(ids);
   });
-  $('#btnApply').addEventListener('click', () => task('Berechne Korrekturen …', async () => setData(await api('applyCorrections', {}))));
+  $('#btnApply').addEventListener('click', () => applyAndFollow());
+  $('#btnShowProblems').addEventListener('click', () => { app.filter = 'problems'; renderList(); $('#list').scrollIntoView({ behavior: 'smooth', block: 'start' }); });
+  $('#btnNrCreate').addEventListener('click', () => task('Erfasse NR-Vorlage …', async () => {
+    const r = await api('createTemplate', 'nr');
+    toast(`NR-Vorlage gespeichert (${r.templatePath.split('/').pop()}).`);
+    await rescan();
+  }));
   $('#btnCancel').addEventListener('click', () => { app.cancelled = true; api('cancel'); });
 
   $('#segMode').addEventListener('click', (e) => {
@@ -405,7 +489,7 @@ function bind() {
     await task('Lese Timeline …', rescan);
   }));
   $('#btnSetup').addEventListener('click', async () => {
-    if (!confirm('Auto-Setup: Projekt auf DaVinci YRGB + Timeline DaVinci WG/Intermediate stellen, fehlende Color Groups anlegen und deren Pre-/Post-Clip befüllen?\n\nBereits eingerichtete Gruppen-Nodes bleiben unverändert.')) return;
+    if (!confirm('Auto-Setup: Projekt auf DaVinci YRGB + Timeline DaVinci WG/Intermediate stellen, alle Color Groups anlegen und deren Pre-/Post-Clip befüllen?\n\nBereits eingerichtete Gruppen-Nodes bleiben unverändert.')) return;
     await task('Auto-Setup …', async () => {
       const r = await api('autoSetup');
       setData(r.data);
@@ -491,7 +575,8 @@ function bind() {
   $$('[data-key]').forEach((el) => el.addEventListener('change', () => {
     const v = el.type === 'checkbox' ? el.checked : Number(el.value);
     if (el.type !== 'checkbox' && !Number.isFinite(v)) return;
-    const recompute = ['exposureTarget', 'blackTarget', 'highlightTarget', 'deadbandStops', 'wbNeutralBlend', 'skinWeight', 'satMatch'].includes(el.dataset.key);
+    const recompute = ['exposureTarget', 'blackTarget', 'highlightTarget', 'deadbandStops', 'wbNeutralBlend', 'skinWeight', 'satMatch', 'satTarget',
+      'highlightRolloff', 'cstNeonFrac', 'cstColorClipFrac', 'cstCastLog2', 'noiseLuma', 'noiseChroma', 'cstFallback'].includes(el.dataset.key);
     saveSettings({ [el.dataset.key]: v }, recompute);
   }));
   $('#btnProfilesSave').addEventListener('click', async () => {

@@ -18,7 +18,7 @@
     </div>
     <div class="top-actions">
       <span id="conn" class="dot" title="Verbindung"></span>
-      <button id="btnRescan" class="ghost" title="Timeline neu einlesen">↻ Einlesen</button>
+      <button id="btnRescan" class="ghost" title="Liest die Timeline neu ein: Kameras erkennen, Gruppen zuweisen, Status aktualisieren. Ändert nichts am Grade.">↻ Timeline einlesen</button>
     </div>
   </header>
 
@@ -34,29 +34,98 @@
   <main>
     <!-- CLIPS -->
     <section id="tab-clips" class="tab active">
-      <div class="toolbar">
-        <div class="btn-group">
-          <button id="btnAnalyzeNew" class="primary">Neue Clips analysieren <span id="cntPending" class="badge">0</span></button>
-          <button id="btnAnalyzeAll" class="ghost">Alle neu analysieren</button>
-          <button id="btnApply" class="ghost">Korrekturen neu berechnen</button>
-          <button id="btnAB" class="ghost" title="EXP/BAL/CONTRAST/SAT aller Clips aus- und einschalten">A/B: AUTO aus</button>
-          <button id="btnOrig" class="ghost" title="Alle Clips auf die Grade-Version von vor AutoGrade zurückschalten">Original-Versionen laden</button>
-          <button id="btnSetup" class="ghost" title="Projekt einstellen, Color Groups anlegen, Pre-/Post-Clip befüllen">Auto-Setup</button>
-        </div>
-        <div class="controls">
-          <div class="seg" id="segMode">
-            <button data-v="konservativ">Konservativ</button>
-            <button data-v="voll">Voll</button>
+      <ol class="guide" id="guide">
+        <li class="step" id="step1">
+          <span class="step-num">1</span>
+          <div class="step-body">
+            <h2>Projekt einrichten</h2>
+            <p class="what">Projekt nach Felix' Doku einstellen, <b>alle</b> Color Groups anlegen (auch für Kameras, die noch nicht da sind),
+              Pre-Clip <code>CAM&gt;DWG</code> und Post-Clip <code>DWG&gt;709</code> befüllen, Node-Baum in der Gallery suchen.
+              Schon eingerichtete Gruppen-Nodes bleiben, wie sie sind.</p>
+            <p class="state" id="state1">–</p>
+            <div class="btn-group"><button id="btnSetup" class="primary">Auto-Setup starten</button></div>
           </div>
-          <label class="slider">Stärke
-            <input id="rngStrength" type="range" min="0" max="100" step="5">
-            <output id="outStrength">80 %</output>
-          </label>
-          <div class="seg" id="segWb" title="Weißabgleich-Ziel">
-            <button data-v="match">WB angleichen</button>
-            <button data-v="neutral">WB neutral</button>
+        </li>
+        <li class="step" id="step2">
+          <span class="step-num">2</span>
+          <div class="step-body">
+            <h2>Analysieren &amp; korrigieren</h2>
+            <p class="what">Misst jeden Clip und schreibt <code>EXP</code>, <code>BAL</code>, <code>CONTRAST</code>, <code>SAT</code>.
+              Überstrahlte Lichter rollt EXP weich ab. Passt der CST sichtbar nicht, kommt der Clip in die Gruppe Rec.709 und wird neu gemessen.</p>
+            <p class="state" id="state2">–</p>
+            <div class="btn-group">
+              <button id="btnAnalyzeNew" class="primary">Neue Clips analysieren <span id="cntPending" class="badge">0</span></button>
+              <button id="btnAnalyzeAll" class="ghost" title="Vergisst alle Messungen und misst die ganze Timeline neu">Alle neu messen</button>
+            </div>
+            <details class="more">
+              <summary>Wie stark korrigieren?</summary>
+              <div class="opt">
+                <div class="seg" id="segMode">
+                  <button data-v="konservativ">Konservativ</button>
+                  <button data-v="voll">Voll</button>
+                </div>
+                <span class="muted small">Konservativ: kleine Schritte (max. ±1 Blende). Voll: größere Korrekturen, für stark daneben belichtetes Material.</span>
+              </div>
+              <div class="opt">
+                <label class="slider">Stärke
+                  <input id="rngStrength" type="range" min="0" max="100" step="5">
+                  <output id="outStrength">80 %</output>
+                </label>
+                <span class="muted small">Skaliert alle vier Nodes. 100 % = volle Rechnung, 50 % = halber Weg.</span>
+              </div>
+              <div class="opt">
+                <div class="seg" id="segWb">
+                  <button data-v="match">WB angleichen</button>
+                  <button data-v="neutral">WB neutral</button>
+                </div>
+                <span class="muted small">Angleichen: alle Kameras auf denselben Weißpunkt (Median der Timeline). Neutral: jeder Clip auf Grau.</span>
+              </div>
+              <p class="muted small">Änderungen rechnen sofort neu – ohne neues Rendern.</p>
+            </details>
           </div>
-        </div>
+        </li>
+        <li class="step" id="step3">
+          <span class="step-num">3</span>
+          <div class="step-body">
+            <h2>Auffällige Clips prüfen</h2>
+            <p class="what">Clips mit Problemen bekommen eine Clipfarbe und einen Marker in der Timeline. Im Marker steht, was los ist und was zu tun ist.</p>
+            <div class="state" id="state3">–</div>
+            <div class="btn-group"><button id="btnShowProblems" class="ghost">Nur diese Clips zeigen</button></div>
+            <details class="more">
+              <summary>Was bedeuten die Farben?</summary>
+              <ul class="legend">
+                <li><i class="f-cst"></i><b>Violett · CST unplausibel</b> – Neonfarben, Farbclipping oder extremer Stich. AutoGrade hat den Clip in Rec.709 gelegt. Passt es trotzdem nicht: Kamera unten von Hand wählen.</li>
+                <li><i class="f-noise"></i><b>Türkis · Rauschen</b> – im Node <code>NR</code> → Motion Effects: Mo.Est. Type <b>Better</b>, Frames <b>3</b>, Threshold wie im Marker (eher zu niedrig).</li>
+                <li><i class="f-eightBit"></i><b>Beige · 8 Bit</b> – 8 Bit ist selten Log. Rec.709 angenommen; ist es doch Log, Kamera von Hand wählen.</li>
+                <li><i class="s-dynamic"></i><b>Orange · Lichtsprung</b> – Belichtung ändert sich im Clip. EXP am Marker keyframen.</li>
+                <li><i class="s-drift"></i><b>Gelb · WB-Drift</b> – Auto-WB der Kamera. BAL am Marker keyframen.</li>
+                <li><i class="s-unknown"></i><b>Lila · Kamera?</b> – nicht erkannt. Kamera in der Liste wählen.</li>
+                <li><i class="s-nogroup"></i><b>Tan · Gruppe fehlt</b> – Schritt 1 ausführen.</li>
+              </ul>
+            </details>
+          </div>
+        </li>
+        <li class="step" id="step4">
+          <span class="step-num">4</span>
+          <div class="step-body">
+            <h2>Vergleichen &amp; weitergraden</h2>
+            <p class="what">Ab hier ist es eure Handarbeit in den restlichen Nodes. Diese Schalter helfen beim Beurteilen:</p>
+            <div class="actions-explained">
+              <button id="btnAB" class="ghost">A/B: AUTO aus</button>
+              <span>Schaltet EXP, BAL, CONTRAST und SAT aller Clips aus und wieder an – vorher/nachher im Viewer.</span>
+              <button id="btnApply" class="ghost">Neu berechnen</button>
+              <span>Rechnet aus den gespeicherten Messungen neu (z. B. nach geänderten Einstellungen), ohne zu rendern.</span>
+              <button id="btnOrig" class="ghost">Original-Versionen laden</button>
+              <span>Schaltet jeden Clip auf seine Grade-Version von vor AutoGrade zurück. Die AutoGrade-Version bleibt erhalten.</span>
+            </div>
+            <p class="muted small">Pro Clip in der Liste: ⟳ neu messen · 🔒 sperren (AutoGrade fasst ihn nicht mehr an) · ↺ AUTO-Werte auf neutral.</p>
+          </div>
+        </li>
+      </ol>
+
+      <div class="list-title">
+        <h2>Clips</h2>
+        <span class="muted small">Klick auf einen Clip wählt ihn für die Look-Vorschau. Kamera-Auswahl überschreibt die Erkennung.</span>
       </div>
       <div class="filters" id="filters"></div>
       <div class="list-head">
@@ -82,8 +151,8 @@
             <button id="btnLookApply" class="primary">Look auf alle Clips anwenden</button>
             <button id="btnLookRemove" class="ghost">Look entfernen</button>
           </div>
-          <p class="muted small">Der Look wird als LUT in den Node <code>LOOK</code> jedes Clips gesetzt. Die automatische Korrektur
-            (AUTO_EXP / AUTO_WB) sitzt davor – Looks lassen sich also jederzeit tauschen, ohne neu zu analysieren.</p>
+          <p class="muted small">Der Look wird als LUT in den Node <code>LOOK</code> jedes Clips gesetzt (nur wenn es den Node gibt). Die Korrektur
+            in EXP/BAL/CONTRAST/SAT sitzt davor – Looks lassen sich jederzeit tauschen, ohne neu zu analysieren.</p>
         </div>
         <div class="look-preview">
           <div class="preview-wrap">
@@ -131,6 +200,30 @@
             <button id="btnTplCreate" class="ghost">Aus Clip unter dem Playhead</button>
             <button id="btnTplApply" class="ghost">Template auf Clips ohne Template anwenden</button>
           </div>
+          <h3>NR-Vorlage (optional)</h3>
+          <p id="nrTplStatus" class="muted small">–</p>
+          <p class="small muted">Die API kann Motion Effects nicht setzen. Deshalb: einen Clip mit dem Node-Baum nehmen, im Node <code>NR</code>
+            Temporal NR einstellen (Mo.Est. Type <b>Better</b>, Frames <b>3</b>, niedriger Threshold) und hier erfassen. Verrauschte Clips,
+            deren Baum AutoGrade gesetzt hat, bekommen dann diese Variante. Ohne Vorlage: nur Marker mit Empfehlung.</p>
+          <div class="stack"><button id="btnNrCreate" class="ghost">NR-Vorlage aus Clip unter dem Playhead</button></div>
+        </div>
+
+        <div class="card">
+          <h2>Prüfungen</h2>
+          <label class="row check"><input data-key="cstFallback" type="checkbox"> CST unplausibel → Clip in Gruppe Rec.709 legen und neu messen</label>
+          <label class="row">Neon-Anteil ab (0–1)
+            <input data-key="cstNeonFrac" type="number" min="0.02" max="0.6" step="0.01"></label>
+          <label class="row">Farbclipping ab (0–1)
+            <input data-key="cstColorClipFrac" type="number" min="0.01" max="0.5" step="0.01"></label>
+          <label class="row">Farbstich ab (Blenden)
+            <input data-key="cstCastLog2" type="number" min="0.3" max="3" step="0.1"></label>
+          <label class="row check"><input data-key="noiseCheck" type="checkbox"> Rauschen messen (ein Standbild pro Clip in voller Auflösung)</label>
+          <label class="row">Rauschen Luma ab (σ, 8 Bit)
+            <input data-key="noiseLuma" type="number" min="0.5" max="8" step="0.1"></label>
+          <label class="row">Rauschen Chroma ab (σ, 8 Bit)
+            <input data-key="noiseChroma" type="number" min="0.5" max="8" step="0.1"></label>
+          <label class="row check"><input data-key="highlightRolloff" type="checkbox"> Überstrahlte Lichter im EXP-Node abrollen (1D-LUT)</label>
+          <p class="muted small">Kleinere Werte = strenger. Felix' Regel: lieber einmal zu oft markieren.</p>
         </div>
 
         <div class="card">
@@ -166,6 +259,8 @@
             <input data-key="wbNeutralBlend" type="number" min="0" max="1" step="0.05"></label>
           <label class="row">Gewicht Hautton (0–1)
             <input data-key="skinWeight" type="number" min="0" max="1" step="0.05"></label>
+          <label class="row">Sättigungsziel (Chroma, 0.08–0.2)
+            <input data-key="satTarget" type="number" min="0.06" max="0.22" step="0.005"></label>
           <label class="row check"><input data-key="satMatch" type="checkbox"> Sättigung zwischen Kameras angleichen</label>
         </div>
 
@@ -188,8 +283,8 @@
           <label class="row check"><input data-key="applyInputColorSpace" type="checkbox"> Eingangsfarbraum pro Kamera setzen</label>
           <label class="row check"><input data-key="setClipColors" type="checkbox"> Clipfarben setzen</label>
           <label class="row check"><input data-key="setMarkers" type="checkbox"> Marker bei Lichtsprung / WB-Drift</label>
-          <p class="muted small">Farben: <b class="c-ok">Grün</b> OK · <b class="c-dyn">Orange</b> Lichtsprung ·
-            <b class="c-drift">Gelb</b> WB-Drift · <b class="c-unk">Lila</b> Kamera unbekannt · <b class="c-tpl">Pink</b> kein Template</p>
+          <p class="muted small">Farben: <b class="c-ok">Grün</b> OK · <b class="c-cst">Violett</b> CST unplausibel · <b class="c-noise">Türkis</b> Rauschen ·
+            <b class="c-dyn">Orange</b> Lichtsprung · <b class="c-drift">Gelb</b> WB-Drift · <b class="c-unk">Lila</b> Kamera unbekannt · <b class="c-tpl">Pink</b> kein Template</p>
         </div>
 
         <div class="card wide">

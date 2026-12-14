@@ -9,7 +9,9 @@ Panel-Plugin (Workflow Integration, macOS). Arbeitet im Standard-Node-Baum der F
 | `CONTRAST` | Slope + Offset = Kontrast um Pivot, optional Power (Gamma) für Tiefen/Lichter | keine Farbverschiebung |
 | `SAT` | Slope = Gain im **HSV**-Node (nur Kanal 2 aktiv) | keine Farbverschiebung |
 
-Alle anderen Nodes (NR, TEMP, HDR, WARPER, CURVES, TRIM, PW1–3, TEXTURE, FINAL) fasst das Plugin nie an.
+Zusätzlich im `EXP`-Node: **Highlight-Rolloff** als 1D-LUT, wenn die Lichter überstrahlen (Ersatz für den Highlights-Regler, den die API nicht erreicht). Eine fremde LUT im EXP-Node bleibt unangetastet.
+
+Alle anderen Nodes (TEMP, HDR, WARPER, CURVES, TRIM, PW1–3, TEXTURE, FINAL) fasst das Plugin nie an. `NR` nur über eine optionale NR-Vorlage (siehe unten).
 
 Außerdem:
 - sortiert Clips nach Kamera in die **Color Groups** der Doku (C-Log2, C-Log3, RWG, S-Log3_cine, …)
@@ -50,11 +52,28 @@ Was bleibt von Hand:
 
 ## Workflow
 
-1. Timeline öffnen, **Einlesen**: Kamera erkennen, Gruppe zuweisen.
-2. **Neue Clips analysieren**: Proxy rendern, messen, die vier Nodes füllen.
-3. Modus, Stärke, WB-Ziel und Kontrast-Regel rechnen sofort neu, ohne neue Analyse.
-4. Orange/gelbe Clips am Marker prüfen (EXP bzw. BAL keyframen).
-5. Ab hier normale Handarbeit in den restlichen Nodes. 🔒 sperrt einen Clip für AutoGrade.
+Der Tab **Clips** führt in vier Schritten durch; der nächste Schritt ist orange umrandet, jeder Knopf erklärt, was er tut.
+
+1. **Projekt einrichten** (Auto-Setup): Projektwerte, **alle** Color Groups (auch für Kameras, die noch nicht in der Timeline sind), Pre-/Post-Clip, Node-Baum.
+2. **Analysieren & korrigieren**: Proxy rendern, messen, die vier Nodes füllen. Clips mit unplausiblem CST werden automatisch in Rec.709 gelegt und neu gemessen.
+3. **Auffällige Clips prüfen**: Clipfarbe + Marker mit Text, was zu tun ist. Filter „Probleme“ in der Liste.
+4. **Vergleichen & weitergraden**: A/B, neu berechnen, Original-Versionen.
+
+## Zuordnungsregeln (Felix)
+
+- **Bilder** (JPG, PNG, TIFF, HEIC, …) → immer Gruppe **sRGB**.
+- **8 Bit** ist selten Log: erkennt AutoGrade eine Log-Kamera, der Clip hat aber 8 Bit (Clip-Attribut „Bit Depth“), kommt er in **Rec.709** und wird markiert (Beige). Unbekannte 8-Bit-Clips ebenfalls Rec.709.
+- **Sicherheitsebene CST**: Nach der Messung wird geprüft, ob das Bild überhaupt stimmen kann – Neon-Sättigung (> 15 % der Pixel), Farbclipping (> 8 %) oder extremer Farbstich (> 1 Blende). Dann: Clip in Gruppe **Rec.709** („damit macht man nichts falsch“), neu messen, violett markieren + Marker. Ist er auch in Rec.709 auffällig, bleibt er dort und wird zur Handprüfung markiert (kein Hin und Her). Eine Kamera-Auswahl von Hand schlägt den Fallback. Clips, die von Hand in einer Gruppe liegen, werden nur markiert.
+
+## Rauschen (NR)
+
+AutoGrade exportiert pro Clip ein Standbild in voller Auflösung (das Proxy ist dafür zu klein) und misst das Rauschen in den flachsten Bildbereichen. Ab σ 1.5 (Luma) bzw. 2.0 (Chroma, 8-Bit-Codewerte) wird der Clip türkis markiert, der Marker enthält die Einstellung für **Motion Effects → Temporal NR: Mo.Est. Type Better, Frames 3, Threshold** (bewusst eher zu niedrig).
+
+Die API kann Motion Effects nicht setzen. Für echte Automatik: einen Clip mit dem Node-Baum nehmen, im Node `NR` Temporal NR einstellen und unter *Einstellungen → Node-Baum → NR-Vorlage* erfassen (oder als `.drx` nach `templates/nr/` legen). Verrauschte Clips, deren Baum AutoGrade gesetzt hat, bekommen dann diese Variante.
+
+## Sättigung
+
+SAT zielt auf ein absolutes Chroma-Niveau der bunten Bildteile (75. Perzentil, Ziel 0.13, einstellbar), berücksichtigt, dass CONTRAST die Chroma schon mit anhebt, gleicht Kameras untereinander an und begrenzt bei Neonfarben und Hauttönen.
 
 Clips, die schon von Hand in einer anderen Gruppe liegen, lässt das Plugin dort.
 
@@ -80,6 +99,7 @@ Vor dem ersten Eingriff legt AutoGrade pro Clip eine lokale Grade-Version **„A
 - Schreiben kann die API in einen Node nur **CDL** (Slope/Offset/Power/Sättigung) und **LUT**. Wheels, Kontrast-Regler, Curves, Qualifier, Windows, Node-Gamma/-Farbraum und das Anlegen von Nodes sind nicht erreichbar. Deshalb kommt der Node-Baum aus einem Template, und Kontrast wird als Slope/Offset gesetzt.
 - Ob Resolve CDL-Werte an den Primary-Wheels anzeigt, ist nicht dokumentiert. Bitte beim ersten Lauf prüfen.
 - Keine Keyframes: Lichtsprünge werden nur markiert.
+- Kein Zugriff auf Motion Effects (NR) und den Highlights-Regler: NR über eine Vorlage, Highlights über eine 1D-LUT im EXP-Node.
 - Ist SAT nicht als HSV-Node eingerichtet, würde der Gain die Helligkeit ändern. Dann *Sättigungs-Node → CDL-Sättigung* wählen.
 
 ## Fehlersuche

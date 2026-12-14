@@ -111,7 +111,7 @@ t('Kameraabgleich: WB-Ziel = Median, Sättigung pro Kamera', () => {
   const mk = (cast, sat) => {
     const m = A.analyzeFrame(makeFrame(W, H, 0.4, cast), W, H, []);
     const agg = A.aggregateClip([0, 5, 10].map((f) => ({ frame: f, m })), DEFAULT_SETTINGS);
-    agg.sat = sat;
+    agg.sat = sat; agg.chP75 = sat; agg.chP95 = sat * 2;
     return agg;
   };
   const clips = [
@@ -122,7 +122,7 @@ t('Kameraabgleich: WB-Ziel = Median, Sättigung pro Kamera', () => {
   const r = computeCorrections(clips, { ...DEFAULT_SETTINGS, strength: 1, wbNeutralBlend: 0 });
   assert(Math.abs(r.get('s1').wbGains[0]) < 0.02, 'Mehrheit bleibt');
   assert(r.get('c1').wbGains[0] > 0.03, 'Ausreißer wird angeglichen');
-  assert(r.get('c1').saturation < 1 && r.get('s1').saturation >= 1);
+  assert(r.get('c1').saturation < r.get('s1').saturation, `${r.get('c1').saturation} ${r.get('s1').saturation}`);
 });
 
 t('Looks: Identität bei 0 %, 33er Cube, Mittelgrau bleibt nahe', () => {
@@ -234,6 +234,87 @@ t('Kompakt-CDL entspricht den vier Einzel-Nodes (für Grau exakt)', () => {
     const cmp = of.map((o) => Math.pow(Math.max(x * sl + o, 0), pw));
     cmp.forEach((v, i) => assert(Math.abs(v - ref[i]) < 0.004, `${x}: ${v} vs ${ref[i]}`));
   }
+});
+
+t('CST-Prüfung: Rec.709-Material im Log-CST wird erkannt, korrektes Material nicht', () => {
+  const CST = require('../lib/cst');
+  const { assessClip } = require('../lib/correction');
+  const W = 160, H = 90;
+  const scene = (u, v) => (v < 0.35 ? [0.55 + 0.2 * v, 0.7 + 0.2 * v, 0.88] : v < 0.55 && u > 0.6 ? [0.72, 0.12, 0.1]
+    : v < 0.6 && u < 0.2 ? [0.78, 0.58, 0.48] : v < 0.75 ? [0.3 + 0.1 * u, 0.32 + 0.1 * u, 0.33 + 0.1 * u] : [0.18, 0.32, 0.12]);
+  const render = (fn) => {
+    const d = new Uint8ClampedArray(W * H * 4);
+    for (let y = 0; y < H; y++) for (let x = 0; x < W; x++) {
+      const i = (y * W + x) * 4, c = fn(scene(x / W, y / H));
+      for (let k = 0; k < 3; k++) d[i + k] = Math.round(CM.clamp(c[k], 0, 1) * 255);
+      d[i + 3] = 255;
+    }
+    return A.aggregateClip([0, 5, 10].map((f) => ({ frame: f, m: A.analyzeFrame(d, W, H, []) })), DEFAULT_SETTINGS);
+  };
+  assert.deepStrictEqual(assessClip(render((c) => c), DEFAULT_SETTINGS).map((f) => f.code), []);
+  for (const g of ['C-Log2', 'C-Log3', 'S-Log3_cine', 'RWG', 'V-Log']) {
+    const f = CST.camToDI(g);
+    const flags = assessClip(render((c) => CST.diToDisplay(f(c))), DEFAULT_SETTINGS);
+    assert(flags.some((x) => x.code === 'cst'), `${g} nicht erkannt`);
+  }
+});
+
+t('Rauschmessung: Sigma wird getroffen, Textur zählt nicht', () => {
+  const W = 640, H = 360;
+  let seed = 7;
+  const rnd = () => { seed = (seed * 16807) % 2147483647; return seed / 2147483647; };
+  const gauss = () => Math.sqrt(-2 * Math.log(rnd() + 1e-12)) * Math.cos(2 * Math.PI * rnd());
+  const mk = (sigma) => {
+    const d = new Uint8ClampedArray(W * H * 4);
+    for (let y = 0; y < H; y++) for (let x = 0; x < W; x++) {
+      const i = (y * W + x) * 4;
+      const tex = x > W / 2 ? 40 * Math.sin(x * 0.9) * Math.sin(y * 0.7) : 0; // rechte Hälfte: feine Struktur
+      const base = 110 + 30 * (y / H) + tex, n = gauss() * sigma;
+      d[i] = base + n; d[i + 1] = base + n; d[i + 2] = base + n; d[i + 3] = 255;
+    }
+    return A.measureNoise(d, W, H);
+  };
+  const clean = mk(0), noisy = mk(3);
+  assert(clean.ok && clean.luma < 0.5, `clean ${clean.luma}`);
+  assert(noisy.ok && Math.abs(noisy.luma - 3) < 0.6, `noisy ${noisy.luma}`);
+  const { nrRecommendation } = require('../lib/correction');
+  const r = nrRecommendation(noisy);
+  assert(r.moEst === 'Better' && r.frames === 3 && r.luma >= 6 && r.luma <= 9);
+});
+
+t('Highlights: Rolloff stetig, monoton, nur über dem Knie', () => {
+  const { highlightCurve, highlightCube } = require('../lib/correction');
+  const f = highlightCurve(0.5, 0.75);
+  assert.strictEqual(f(0.3), 0.3);
+  assert(Math.abs(f(0.5001) - 0.5001) < 1e-4);
+  let prev = -1;
+  for (let x = 0; x <= 1; x += 0.01) { assert(f(x) >= prev); prev = f(x); }
+  assert(f(0.65) < 0.65 - 0.06 && f(1) < 0.62);
+  const lines = highlightCube(0.5, 0.5).trim().split('\n');
+  assert(lines.includes('LUT_1D_SIZE 1024') && lines.length === 1024 + 3);
+});
+
+t('Sättigung: flaches Bild wird angehoben, Neon und Haut begrenzt', () => {
+  const W = 120, H = 68;
+  const base = A.aggregateClip([0, 5, 10].map((f) => ({ frame: f, m: A.analyzeFrame(makeFrame(W, H, 0.4, [1, 1, 1]), W, H, []) })), DEFAULT_SETTINGS);
+  const run = (patch) => computeCorrections([{ id: 'a', camera: 'x', m: { ...base, ...patch } }], { ...DEFAULT_SETTINGS, strength: 1 }).get('a');
+  const dull = run({ chP75: 0.06, chP95: 0.12 });
+  assert(dull.saturation > 1.1, `dull ${dull.saturation}`);
+  const loud = run({ chP75: 0.2, chP95: 0.5 });
+  assert(loud.saturation < 1, `loud ${loud.saturation}`);
+  const skin = run({ chP75: 0.06, chP95: 0.12, skin: { angle: 123, mag: 0.15, count: 500, rgb: [0.7, 0.5, 0.4] } });
+  assert(skin.saturation < dull.saturation && skin.notes.some((n) => /Haut/.test(n)));
+});
+
+t('Kameras: Bilder → sRGB, 8 Bit → Rec.709, alle Gruppen', () => {
+  const { allGroups, bitDepthOf } = require('../lib/cameras');
+  assert.strictEqual(detectCamera({ fileName: 'Logo.PNG' }, DEFAULT_PROFILES).group, 'sRGB');
+  const d8 = detectCamera({ fileName: 'C0001.MP4', camera: 'ILCE-7SM3', bitDepth: 8 }, DEFAULT_PROFILES);
+  assert(d8.group === 'Rec.709' && d8.eightBit && d8.logGroup === 'S-Log3_cine');
+  assert.strictEqual(detectCamera({ fileName: 'B001.R3D', bitDepth: 8 }, DEFAULT_PROFILES).group, 'RWG', 'RAW bleibt');
+  assert.strictEqual(bitDepthOf({ 'Bit Depth': '10 bit' }), 10);
+  const g = allGroups();
+  for (const x of ['C-Log2', 'RWG', 'Rec.709', 'sRGB', 'GoPro', 'S-Log3']) assert(g.includes(x));
 });
 
 console.log(`\n${passed} Tests bestanden.`);

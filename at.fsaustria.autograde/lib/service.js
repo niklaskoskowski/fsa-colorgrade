@@ -11,19 +11,23 @@ const fs = require('fs');
 const path = require('path');
 const R = require('./resolve');
 const store = require('./store');
-const { detectCamera } = require('./cameras');
-const { computeCorrections, IDENTITY_CDL } = require('./correction');
+const { detectCamera, allGroups, bitDepthOf, DISPLAY_GROUPS, REC709_GROUP } = require('./cameras');
+const { computeCorrections, assessClip, highlightCube, highlightFileName, IDENTITY_CDL } = require('./correction');
 const { ANALYSIS_VERSION } = require('./analyze');
 const Looks = require('./looks');
 const CST = require('./cst');
 
 const PROXY_DIR = path.join(store.ROOT, 'proxy');
+const STILL_DIR = path.join(store.ROOT, 'noise_stills');
 const TEMPLATE_DIR = path.join(store.ROOT, 'templates');
 const BUNDLED_TEMPLATES = path.join(__dirname, '..', 'templates');
 const RESTORE_FILE = path.join(store.ROOT, 'restore_post_clip.json');
 const MARKER_TAG = 'autograde';
 const AUTO_KEYS = ['exp', 'bal', 'contrast', 'sat'];
 const COLORS = { ok: 'Green', dynamic: 'Orange', drift: 'Yellow', unknown: 'Purple', notemplate: 'Pink', nogroup: 'Tan', error: 'Chocolate' };
+// Clip- und Markerfarbe je Prüf-Flag (Status „Prüfen“)
+const FLAG_COLORS = { cst: ['Violet', 'Red'], cstFallback: ['Violet', 'Red'], eightBit: ['Beige', 'Sand'], noise: ['Teal', 'Cyan'] };
+const isDisplayGroup = (g) => DISPLAY_GROUPS.includes(String(g || '').toLowerCase());
 
 let live = new Map();
 let cancelled = false;
@@ -49,6 +53,35 @@ function templateFile(settings) {
     const f = fs.readdirSync(BUNDLED_TEMPLATES).filter((x) => /\.drx$/i.test(x)).sort()[0];
     return f ? path.join(BUNDLED_TEMPLATES, f) : null;
   } catch (_) { return null; }
+}
+
+/** Variante des Node-Baums mit vorbereiteter Temporal NR (Motion Effects) im Node NR – für verrauschte Clips. */
+function nrTemplateFile(settings) {
+  if (settings.nrTemplatePath && fs.existsSync(settings.nrTemplatePath)) return settings.nrTemplatePath;
+  try {
+    const dir = path.join(BUNDLED_TEMPLATES, 'nr');
+    const f = fs.readdirSync(dir).filter((x) => /\.drx$/i.test(x)).sort()[0];
+    return f ? path.join(dir, f) : null;
+  } catch (_) { return null; }
+}
+
+/** Prüf-Flags eines Clips: Messung (CST, Rauschen, Lichtsprung, Drift) + Zuordnung (8 Bit, Rec.709-Fallback). */
+function flagsOf(st, settings, valid = true) {
+  const flags = [];
+  if (st.cstFallback) {
+    flags.push({ code: 'cstFallback', level: 'problem',
+      text: `CST für ${st.cstFallback.from} war unplausibel (${st.cstFallback.reason.replace(/^CST unplausibel: /, '')}) → Rec.709-Gruppe` });
+  }
+  if (st.eightBit) flags.push({ code: 'eightBit', level: 'problem', text: `8 Bit – Rec.709 statt ${st.eightBit.logGroup || 'Log'} angenommen` });
+  if (valid && st.m && st.m.ok) {
+    for (const f of assessClip(st.m, settings)) {
+      if (f.code === 'cst' && st.cstFallback) f.text = `Auch in Rec.709 auffällig: ${f.text.replace(/^CST unplausibel: /, '')} – Clip von Hand prüfen`;
+      flags.push(f);
+    }
+  }
+  if (st.nrApplied) flags.push({ code: 'nrApplied', level: 'info', text: 'NR-Vorlage gesetzt (Temporal NR)' });
+  if (st.corr && st.corr.highlights) flags.push({ code: 'highlights', level: 'info', text: `Highlights −${Math.round(st.corr.highlights.amount * 100)} %` });
+  return flags;
 }
 
 /**
@@ -98,7 +131,7 @@ async function groupMap(project) {
   return map;
 }
 
-function statusOf(st, info) {
+function statusOf(st, info, flags = []) {
   if (st.locked) return 'locked';
   if (!info.profileId) return 'unknown';
   if (info.groupMissing) return 'nogroup';
@@ -107,7 +140,80 @@ function statusOf(st, info) {
   if (!st.m.ok) return 'error';
   if (st.m.dynamic) return 'dynamic';
   if (st.m.drifting) return 'drift';
+  if (flags.some((f) => f.level === 'problem')) return 'check';
   return 'ok';
+}
+
+/** Highlight-Rolloff als 1D-LUT im EXP-Node. Fremde LUTs im Node bleiben unangetastet. */
+async function setHighlightLut(graph, index, hl, settings, idLut) {
+  if (!graph || !index) return 'kein Node';
+  const cur = String((await R.tryCall(graph, 'GetLUT', index)) || '');
+  if (cur && !/AutoGrade_/.test(cur)) return 'fremde LUT';
+  if (hl) {
+    const file = path.join(settings.lutDir, 'Highlights', highlightFileName(hl));
+    return (await R.tryCall(graph, 'SetLUT', index, file)) ? 'gesetzt' : 'fehlgeschlagen';
+  }
+  if (/AutoGrade_HL_/.test(cur)) await R.tryCall(graph, 'SetLUT', index, idLut);
+  return 'aus';
+}
+
+function writeHighlightLuts(settings, list) {
+  const dir = path.join(settings.lutDir, 'Highlights');
+  let fresh = 0;
+  for (const hl of list) {
+    if (!hl) continue;
+    const f = path.join(dir, highlightFileName(hl));
+    if (fs.existsSync(f)) continue;
+    store.ensureDir(dir);
+    fs.writeFileSync(f, highlightCube(hl.knee, hl.amount));
+    fresh++;
+  }
+  return fresh;
+}
+
+const frameToTc = (frame, fps) => {
+  const r = Math.max(1, Math.round(fps));
+  const f = Math.max(0, Math.round(frame));
+  const p = (n) => String(n).padStart(2, '0');
+  return `${p(Math.floor(f / (r * 3600)))}:${p(Math.floor(f / (r * 60)) % 60)}:${p(Math.floor(f / r) % 60)}:${p(f % r)}`;
+};
+
+/**
+ * Rauschmessung: pro Clip ein Standbild in voller Auflösung aus der Gallery exportieren (das Proxy ist dafür
+ * zu klein und zu stark komprimiert). Läuft auf der Color-Page, Post-Clip ist dabei noch an (Display).
+ */
+async function grabNoiseStills(c, ready, settings) {
+  const out = {};
+  if (!settings.noiseCheck) return out;
+  const gallery = await R.tryCall(c.project, 'GetGallery');
+  const album = gallery && (await R.tryCall(gallery, 'GetCurrentStillAlbum'));
+  if (!album || !R.has(c.timeline, 'GrabStill')) return out;
+  const fps = parseFloat(await R.call(c.timeline, 'GetSetting', 'timelineFrameRate')) || 25;
+  try { fs.rmSync(STILL_DIR, { recursive: true, force: true }); } catch (_) { /* egal */ }
+  store.ensureDir(STILL_DIR);
+  const before = await R.tryCall(c.timeline, 'GetCurrentTimecode');
+  const list = ready.slice(0, settings.noiseMaxClips || 200);
+  let k = 0;
+  try {
+    for (const t of list) {
+      if (cancelled) break;
+      progress({ phase: 'noise', done: ++k, total: list.length, text: `Standbilder für Rauschmessung ${k}/${list.length}` });
+      const [a, b] = [...t.visible].sort((x, y) => (y[1] - y[0]) - (x[1] - x[0]))[0];
+      if (!(await R.tryCall(c.timeline, 'SetCurrentTimecode', frameToTc(Math.floor((a + b) / 2), fps)))) continue;
+      const still = await R.tryCall(c.timeline, 'GrabStill');
+      if (!still) continue;
+      const known = new Set(fs.readdirSync(STILL_DIR));
+      await R.tryCall(album, 'ExportStills', [still], STILL_DIR, `ag_noise_${k}`, 'png');
+      await R.tryCall(album, 'DeleteStills', [still]);
+      const fresh = fs.readdirSync(STILL_DIR).filter((f) => !known.has(f));
+      const png = fresh.find((f) => /\.png$/i.test(f));
+      for (const f of fresh) if (f !== png) { try { fs.unlinkSync(path.join(STILL_DIR, f)); } catch (_) { /* egal */ } }
+      if (png) out[t.id] = `ag://app/__still/${encodeURIComponent(png)}`;
+    }
+  } finally {
+    if (before) await R.tryCall(c.timeline, 'SetCurrentTimecode', before);
+  }
+  return out;
 }
 
 function ensureLut(settings, presetId, intensity) {
@@ -199,16 +305,19 @@ async function scan() {
       .map((k) => meta[k]).filter(Boolean).join(' ');
 
     let det;
+    const bitDepth = bitDepthOf(props, meta);
     if (st.manualCamera) {
       const p = settings.profiles.find((x) => x.id === st.manualCamera);
       det = p ? { profile: p, group: p.group, inputColorSpace: p.inputColorSpace, inputGamma: p.inputGamma, source: 'manuell' } : { profile: null };
     } else {
-      det = detectCamera({ fileName, filePath, codec, camera, bin: '' }, settings.profiles);
-      if (!det.profile) {
+      det = detectCamera({ fileName, filePath, codec, camera, bin: '', bitDepth }, settings.profiles);
+      if (!det.profile || det.unknownCamera) {
         if (!binMap) binMap = await R.buildBinMap(c.project);
-        det = detectCamera({ fileName, filePath, codec, camera, bin: binMap.get(mpiId) || '' }, settings.profiles);
+        det = detectCamera({ fileName, filePath, codec, camera, bin: binMap.get(mpiId) || '', bitDepth }, settings.profiles);
       }
     }
+    st.eightBit = det.eightBit && !st.manualCamera ? { logGroup: det.logGroup || null } : null;
+    if (!st.eightBit) delete st.eightBit;
 
     // Farbraum-Zuordnung: Color Group oder Eingangsfarbraum
     let groupName = null, groupMissing = false;
@@ -216,7 +325,7 @@ async function scan() {
       const cur = await R.tryCall(it.item, 'GetColorGroup');
       const curName = cur ? String((await R.tryCall(cur, 'GetName')) || '') : '';
       groupName = curName || null;
-      const want = det.group;
+      const want = (!st.manualCamera && st.forceGroup) || det.group;
       if (want && curName.toLowerCase() !== want.toLowerCase() && settings.assignGroups && !st.locked && (!curName || st.groupSetBy === 'autograde' || st.manualCamera)) {
         const g = groups.get(want.toLowerCase());
         if (g && (await R.tryCall(it.item, 'AssignToColorGroup', g))) {
@@ -250,26 +359,30 @@ async function scan() {
       cameraSource: det.profile ? det.source : null,
     });
     st.compact = compact;
-    const status = statusOf(st, info);
+    const flags = flagsOf(st, settings, st.fingerprint === info.fingerprint);
+    const status = statusOf(st, info, flags);
     live.set(it.id, { ...it, nodes: nm, info, status });
-    out.push(publicItem(it.id, st, status, it));
+    out.push(publicItem(it.id, st, status, it, flags));
   }
   if (missing.size) warnings.push(`Color Groups fehlen im Projekt: ${[...missing].join(', ')} – „Auto-Setup“ legt sie an und befüllt Pre-/Post-Clip.`);
   for (const id of Object.keys(state.items)) if (!live.has(id)) delete state.items[id];
   save(c, state);
   progress({ phase: 'idle' });
+  let absentGroups = [];
+  if (useGroups) absentGroups = allGroups(settings.profiles).filter((g) => !groups.has(g.toLowerCase()));
   return {
     project: c.projectName, timeline: c.timelineName, fps, managed, pipeline: settings.pipeline, warnings,
-    missingGroups: [...missing],
+    missingGroups: [...missing], absentGroups,
+    nrTemplatePath: nrTemplateFile(settings),
     templatePath: templateFile(settings),
     unsupportedGroups: [...missing].filter((g) => !CST.supports(g)),
     items: out,
   };
 }
 
-function publicItem(id, st, status, it) {
+function publicItem(id, st, status, it, flags = []) {
   return {
-    id, status,
+    id, status, flags,
     name: st.name, fileName: st.fileName, track: st.track, start: st.start, end: st.end,
     visible: it ? it.visible : null, group: st.group || null, compact: !!st.compact,
     camera: st.camera, cameraLabel: st.cameraLabel, cameraSource: st.cameraSource, manualCamera: st.manualCamera || null,
@@ -277,6 +390,7 @@ function publicItem(id, st, status, it) {
     m: st.m ? {
       ok: st.m.ok, reason: st.m.reason, lum: st.m.lum, expRange: st.m.expRange, wbDrift: st.m.wbDrift,
       skin: st.m.skin ? { angle: st.m.skin.angle } : null, dynamic: st.m.dynamic, drifting: st.m.drifting,
+      noise: st.m.noise || null,
     } : null,
     corr: st.corr || null,
   };
@@ -304,9 +418,10 @@ async function prepareAnalysis(ids) {
       t.nodes = await R.nodeMap(t.item);
       t.info.hasTemplate = hasAutoNodes(t.nodes, settings);
       if (!t.info.hasTemplate) skipped.push(t.id);
+      else { const st = state.items[t.id]; st.treeBy = 'autograde'; delete st.nrApplied; }
     }
     const ready = targets.filter((t) => !skipped.includes(t.id) && t.visible && t.visible.length);
-    if (!ready.length) return { clips: [], skipped };
+    if (!ready.length) { save(c, state); return { clips: [], skipped }; }
 
     // AUTO-Nodes neutralisieren, LOOK auf Identität
     const idLut = ensureLut(settings, 'identity', 0);
@@ -314,14 +429,22 @@ async function prepareAnalysis(ids) {
     let k = 0;
     for (const t of ready) {
       progress({ phase: 'prep', done: ++k, total: ready.length, text: `Bereite Clips vor ${k}/${ready.length}` });
-      if (t.info.compact) { await R.setCDL(t.item, 1, IDENTITY_CDL); state.items[t.id].compactOwned = true; continue; }
+      if (t.info.compact) {
+        await R.setCDL(t.item, 1, IDENTITY_CDL); state.items[t.id].compactOwned = true;
+        await setHighlightLut(t.nodes.graph, 1, null, settings, idLut);
+        continue;
+      }
       for (const key of AUTO_KEYS) {
         await R.setCDL(t.item, nodeIdx(t, settings, key), IDENTITY_CDL);
         await R.tryCall(t.nodes.graph, 'SetNodeEnabled', nodeIdx(t, settings, key), true);
       }
+      await setHighlightLut(t.nodes.graph, nodeIdx(t, settings, 'exp'), null, settings, idLut);
       const li = nodeIdx(t, settings, 'look');
       if (li) await R.tryCall(t.nodes.graph, 'SetLUT', li, idLut);
     }
+
+    // Rauschen: Standbilder in voller Auflösung (vor dem Abschalten des Post-Clips → Display wie beim Graden)
+    const stills = await grabNoiseStills(c, ready, settings);
 
     // Szenenbezogene Messung: Post-Clip (DWG>709) der beteiligten Gruppen für das Proxy abschalten.
     // Das Proxy enthält dann DaVinci Wide Gamut / Intermediate – exakt, ohne Annahmen über Tonemapping.
@@ -372,7 +495,7 @@ async function prepareAnalysis(ids) {
     save(c, state);
     return {
       proxyUrl: `ag://app/__proxy/${encodeURIComponent(path.basename(file))}`,
-      fps, markIn, skipped, mode,
+      fps, markIn, skipped, mode, stills,
       settings: {
         sampleFps: settings.sampleFps, maxSamplesPerClip: settings.maxSamplesPerClip,
         dynamicStops: settings.dynamicStops, wbDriftThreshold: settings.wbDriftThreshold,
@@ -408,12 +531,31 @@ async function applyCorrections(opts = {}) {
   if (!live.size) await scan();
   const { c, settings, state } = await load();
   const clips = [];
+  const reanalyze = [];
   for (const [id, t] of live) {
     const st = state.items[id];
     if (!st || !st.m || !st.m.ok || st.fingerprint !== t.info.fingerprint || !t.info.profileId) continue;
-    clips.push({ id, camera: t.info.profileId, m: st.m, locked: !!st.locked });
+    // Sicherheitsebene CST: unplausibles Bild → erst einmal Rec.709-Gruppe (Felix), dann neu messen
+    const cst = assessClip(st.m, settings).find((f) => f.code === 'cst');
+    if (cst && settings.cstFallback && settings.pipeline === 'groups' && !st.locked && !st.manualCamera && !st.forceGroup &&
+        t.info.group && !isDisplayGroup(t.info.group) && st.groupSetBy === 'autograde') {
+      st.forceGroup = REC709_GROUP;
+      st.cstFallback = { from: t.info.group, reason: cst.text, at: new Date().toISOString() };
+      st.fingerprint = null;
+      reanalyze.push(id);
+      continue;
+    }
+    // Kamera-Schlüssel inkl. Gruppe: ein 8-Bit/Fallback-Clip zählt nicht zur Log-Gruppe seiner Kamera
+    clips.push({ id, camera: `${t.info.profileId}|${t.info.group || ''}`, m: st.m, locked: !!st.locked });
   }
   const corr = computeCorrections(clips, settings);
+  const idLut = ensureLut(settings, 'identity', 0);
+  try {
+    if (writeHighlightLuts(settings, [...corr.values()].map((r) => r.highlights))) await R.tryCall(c.project, 'RefreshLUTList');
+  } catch (e) {
+    throw new Error(`LUT-Ordner nicht beschreibbar (${settings.lutDir}). setup.sh ausführen. ${e.message}`);
+  }
+  const nrTpl = nrTemplateFile(settings);
 
   const back = await R.switchPage('color');
   const tStart = (await R.tryCall(c.timeline, 'GetStartFrame')) || 0;
@@ -431,24 +573,49 @@ async function applyCorrections(opts = {}) {
       const t = live.get(cl.id), r = corr.get(cl.id);
       if (r) await ensureVersion(t, settings);
       if (!t.info.hasTemplate || !r) continue;
+      const st = state.items[cl.id];
+      const notes = [...r.notes];
+      // Rauschen: NR-Variante des Node-Baums (Temporal NR vorbereitet), nur wo AutoGrade den Baum gesetzt hat
+      const noisy = assessClip(st.m, settings).some((f) => f.code === 'noise');
+      if (noisy && nrTpl && !t.info.compact && st.treeBy === 'autograde' && !st.nrApplied) {
+        if (await R.applyDRX(t.item, c.timeline, nrTpl)) {
+          t.nodes = await R.nodeMap(t.item);
+          if (hasAutoNodes(t.nodes, settings)) st.nrApplied = true;
+          else { await R.applyDRX(t.item, c.timeline, templateFile(settings)); t.nodes = await R.nodeMap(t.item); notes.push('NR-Vorlage ohne EXP/BAL/CONTRAST/SAT – nicht verwendet'); }
+        }
+      }
       let ok = true;
       if (t.info.compact) ok = !!(await R.setCDL(t.item, 1, r.cdl.compact));
       else for (const key of AUTO_KEYS) ok = !!(await R.setCDL(t.item, nodeIdx(t, settings, key), r.cdl[key])) && ok;
-      const st = state.items[cl.id];
+      const hlRes = await setHighlightLut(t.nodes.graph, t.info.compact ? 1 : nodeIdx(t, settings, 'exp'), r.highlights, settings, idLut);
+      if (r.highlights && hlRes !== 'gesetzt') notes.push(`Highlights-LUT nicht gesetzt (${hlRes})`);
       st.corr = {
         exposureStops: r.exposureStops, shadowStops: r.shadowStops, highlightStops: r.highlightStops,
         contrast: r.contrast, pivot: r.pivot, power: r.power, wbGains: r.wbGains, saturation: r.saturation,
-        notes: ok ? r.notes : [...r.notes, 'CDL konnte nicht gesetzt werden'], ok,
+        highlights: hlRes === 'gesetzt' ? r.highlights : null,
+        notes: ok ? notes : [...notes, 'CDL konnte nicht gesetzt werden'], ok,
       };
-      const status = statusOf(st, t.info);
+      const flags = flagsOf(st, settings);
+      const status = statusOf(st, t.info, flags);
       t.status = status;
-      if (settings.setClipColors && COLORS[status]) await R.tryCall(t.item, 'SetClipColor', COLORS[status]);
+      const problems = flags.filter((f) => f.level === 'problem' && FLAG_COLORS[f.code]);
+      if (settings.setClipColors) {
+        const color = status === 'check' && problems.length ? FLAG_COLORS[problems[0].code][0] : COLORS[status];
+        if (color) await R.tryCall(t.item, 'SetClipColor', color);
+      }
       if (settings.setMarkers && (st.m.dynamic || st.m.drifting) && st.m.jumpFrame != null) {
         const dyn = st.m.dynamic;
         await R.tryCall(c.timeline, 'AddMarker', st.m.jumpFrame - tStart, dyn ? 'Orange' : 'Yellow',
           dyn ? 'AutoGrade: Lichtsprung' : 'AutoGrade: WB-Drift',
           dyn ? `Belichtung schwankt um ${st.m.expRange.toFixed(1)} Blenden – EXP hier ggf. keyframen.`
             : 'Weißabgleich wandert (Auto-WB?) – BAL ggf. keyframen.', 1, MARKER_TAG);
+      }
+      if (settings.setMarkers && problems.length && t.visible && t.visible.length) {
+        const [a, b] = [...t.visible].sort((x, y) => (y[1] - y[0]) - (x[1] - x[0]))[0];
+        let f = Math.floor((a + b) / 2);
+        if (f === st.m.jumpFrame) f += 1;
+        await R.tryCall(c.timeline, 'AddMarker', f - tStart, FLAG_COLORS[problems[0].code][1], 'AutoGrade: prüfen',
+          problems.map((x) => x.text).join(' · '), 1, MARKER_TAG);
       }
     }
     if (settings.setClipColors) {
@@ -457,6 +624,7 @@ async function applyCorrections(opts = {}) {
         if (st.locked) continue;
         const s = statusOf(st, t.info);
         if (['unknown', 'notemplate', 'nogroup', 'error'].includes(s)) await R.tryCall(t.item, 'SetClipColor', COLORS[s]);
+        else if (reanalyze.includes(id)) await R.tryCall(t.item, 'SetClipColor', FLAG_COLORS.cstFallback[0]);
       }
     }
   } finally {
@@ -464,7 +632,8 @@ async function applyCorrections(opts = {}) {
   }
   save(c, state);
   progress({ phase: 'idle' });
-  return scan();
+  const data = await scan();
+  return { ...data, reanalyze: reanalyze.filter((id) => live.has(id)) };
 }
 
 /** A/B: die vier AUTO-Nodes aller (nicht gesperrten) Clips ein-/ausschalten. */
@@ -566,13 +735,15 @@ async function listGalleryStills() {
   return out;
 }
 
-function adoptTemplate(drx, settings, source) {
+const TEMPLATE_NAMES = { main: 'AutoGrade_NodeTree.drx', nr: 'AutoGrade_NodeTree_NR.drx' };
+function adoptTemplate(drx, settings, source, kind = 'main') {
   store.ensureDir(TEMPLATE_DIR);
-  const dest = path.join(TEMPLATE_DIR, 'AutoGrade_NodeTree.drx');
+  const dest = path.join(TEMPLATE_DIR, TEMPLATE_NAMES[kind]);
   if (path.resolve(drx) !== dest) fs.copyFileSync(drx, dest);
-  for (const f of fs.readdirSync(TEMPLATE_DIR)) if (f !== 'AutoGrade_NodeTree.drx') { try { fs.unlinkSync(path.join(TEMPLATE_DIR, f)); } catch (_) { /* egal */ } }
-  store.saveSettings({ templatePath: dest });
-  return { templatePath: dest, source, verified: drxHasLabels(dest, settings) };
+  const keep = new Set(Object.values(TEMPLATE_NAMES));
+  for (const f of fs.readdirSync(TEMPLATE_DIR)) if (!keep.has(f)) { try { fs.unlinkSync(path.join(TEMPLATE_DIR, f)); } catch (_) { /* egal */ } }
+  store.saveSettings(kind === 'nr' ? { nrTemplatePath: dest } : { templatePath: dest });
+  return { templatePath: dest, source, kind, verified: drxHasLabels(dest, settings) };
 }
 
 /** Node-Baum aus einem Gallery-Still übernehmen. */
@@ -639,7 +810,8 @@ async function findTemplateInGallery() {
 }
 
 
-async function createTemplate() {
+/** kind 'main' = Standard-Node-Baum · 'nr' = gleicher Baum mit eingestellter Temporal NR im Node NR. */
+async function createTemplate(kind = 'main') {
   const { c, settings } = await load();
   const back = await R.switchPage('color');
   try {
@@ -656,11 +828,11 @@ async function createTemplate() {
     const exported = await exportStillDrx(album, still, tmp, `ag_${Date.now()}`);
     await R.tryCall(album, 'DeleteStills', [still]);
     if (!exported) throw new Error('Still-Export fehlgeschlagen (keine .drx geschrieben).');
-    const drx = adoptTemplate(exported, settings, 'Clip unter Playhead').templatePath;
+    const drx = adoptTemplate(exported, settings, 'Clip unter Playhead', kind === 'nr' ? 'nr' : 'main').templatePath;
     try { fs.rmSync(tmp, { recursive: true, force: true }); } catch (_) { /* egal */ }
     const tools = {};
     for (const k of AUTO_KEYS) tools[label(settings, k)] = await R.tryCall(nm.graph, 'GetToolsInNode', nm.map[label(settings, k)]);
-    return { templatePath: drx, nodes: nm.map, hasLook: !!nm.map[label(settings, 'look')], tools };
+    return { templatePath: drx, kind, nodes: nm.map, hasLook: !!nm.map[label(settings, 'look')], tools };
   } finally {
     await back();
   }
@@ -719,7 +891,9 @@ async function autoSetup() {
   const first = await scan();
   const { c, settings } = await load();
   const project = await fixProject();
-  const wanted = new Set(first.missingGroups);
+  // Immer alle Gruppen anlegen – falls später Material anderer Kameras dazukommt
+  const wanted = new Set(allGroups(settings.profiles));
+  for (const g of first.missingGroups) wanted.add(g);
   for (const [, t] of live) if (t.info.group) wanted.add(t.info.group);
   const dir = path.join(settings.lutDir, 'CST');
   try { store.ensureDir(dir); } catch (e) {
@@ -776,12 +950,13 @@ async function resetClip(id) {
       const i = nodeIdx(t, settings, key);
       if (i) await R.setCDL(t.item, i, IDENTITY_CDL);
     }
+    await setHighlightLut(t.nodes.graph, t.info.compact ? 1 : nodeIdx(t, settings, 'exp'), null, settings, ensureLut(settings, 'identity', 0));
     await R.tryCall(t.item, 'ClearClipColor');
   } finally {
     await back();
   }
   const st = state.items[id] || {};
-  delete st.m; delete st.corr; delete st.fingerprint;
+  delete st.m; delete st.corr; delete st.fingerprint; delete st.forceGroup; delete st.cstFallback;
   save(c, state);
   return scan();
 }
@@ -819,6 +994,7 @@ async function setCamera(id, profileId) {
   const { c, state } = await load();
   const st = state.items[id] || (state.items[id] = {});
   if (profileId) st.manualCamera = profileId; else delete st.manualCamera;
+  delete st.forceGroup; delete st.cstFallback; // Handentscheidung schlägt den Rec.709-Fallback
   st.fingerprint = null;
   save(c, state);
   return scan();
@@ -907,7 +1083,7 @@ const getSettings = () => store.loadSettings();
 const saveSettings = (patch) => store.saveSettings(patch);
 
 module.exports = {
-  PROXY_DIR, setProgressSink, cancel,
+  PROXY_DIR, STILL_DIR, setProgressSink, cancel, frameToTc,
   scan, prepareAnalysis, saveMeasurements, applyCorrections, applyLook, setAutoEnabled,
   createTemplate, applyTemplate, autoSetup, restoreOriginal, listGalleryStills, useGalleryStill, useTemplateFile, findTemplateInGallery, resetClip, setLocked, setCamera, forgetAnalysis,
   checkProject, fixProject, dumpCurrentClip, getSettings, saveSettings,

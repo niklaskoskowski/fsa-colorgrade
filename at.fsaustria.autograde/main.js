@@ -21,13 +21,15 @@ protocol.registerSchemesAsPrivileged([
   { scheme: 'ag', privileges: { standard: true, secure: true, supportFetchAPI: true, corsEnabled: true, stream: true } },
 ]);
 
-/** Liefert Dateien des Plugins (ag://app/...) bzw. das Analyse-Proxy (ag://app/__proxy/...). */
+/** Liefert Dateien des Plugins (ag://app/...), das Analyse-Proxy (ag://app/__proxy/...) und Rausch-Standbilder (ag://app/__still/...). */
 function resolveUrl(url) {
   const u = new URL(url);
   const rel = decodeURIComponent(u.pathname);
   let file;
   if (rel.startsWith('/__proxy/')) {
     file = path.join(service.PROXY_DIR, path.basename(rel));
+  } else if (rel.startsWith('/__still/')) {
+    file = path.join(service.STILL_DIR, path.basename(rel));
   } else {
     file = path.normalize(path.join(PLUGIN_DIR, rel));
     if (!file.startsWith(PLUGIN_DIR + path.sep)) return null;
@@ -105,7 +107,7 @@ function registerIpc() {
     if (r.canceled || !r.filePaths[0]) return null;
     return service.useTemplateFile(r.filePaths[0]);
   });
-  handle('createTemplate', () => service.createTemplate());
+  handle('createTemplate', (kind) => service.createTemplate(kind));
   handle('applyTemplate', (ids, force) => service.applyTemplate(ids, force));
   handle('resetClip', (id) => service.resetClip(id));
   handle('setLocked', (id, locked) => service.setLocked(id, locked));

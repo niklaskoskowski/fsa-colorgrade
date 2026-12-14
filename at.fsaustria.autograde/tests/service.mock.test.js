@@ -95,6 +95,8 @@ const timeline = {
   AddMarker: async (f, color, name, note, d, cd) => { markers[f] = { color, name, customData: cd }; return true; },
   DeleteMarkerAtFrame: async (f) => { delete markers[f]; return true; },
   GetCurrentVideoItem: async () => items[0], GrabStill: async () => ({ label: '', labels: TREE }),
+  tc: '01:00:00:00', tcLog: [],
+  GetCurrentTimecode: async () => timeline.tc, SetCurrentTimecode: async (tc) => { timeline.tc = tc; timeline.tcLog.push(tc); return true; },
 };
 const project = {
   GetName: async () => 'Testprojekt', GetCurrentTimeline: async () => timeline,
@@ -132,11 +134,14 @@ R.renderProxy = async (_p, _t, o) => {
   s = setup.data;
   const rep = Object.fromEntries(setup.groups.map((g) => [g.name, g]));
   assert(rep.RWG.created && rep.RWG.pre === 'DCTL' && rep.RWG.post === 'DCTL');
+  for (const g of ['Rec.709', 'sRGB', 'GoPro', 'V-Log', 'AWG4', 'S-Log3']) assert(rep[g] && rep[g].created, `Gruppe ${g} immer anlegen`);
+  assert(/keine Formel/.test(rep.GoPro.pre));
+  assert.deepStrictEqual(setup.data.absentGroups, []);
   assert.strictEqual(rep['C-Log2'].pre, 'vorhanden (nicht verändert)');
   assert.strictEqual(groups[0].pre.luts[1], 'Felix/eigener_CST.cube');
   assert(/AutoGrade_CAM_C-Log3_to_DWG\.dctl$/.test(groups[1].pre.luts[1]));
   assert(/AutoGrade_DWG_to_Rec709_G22\.dctl$/.test(groups[1].post.luts[1]));
-  assert(fs.readFileSync(groups[3].pre.luts[1], 'utf8').includes('__DEVICE__ float3 transform'));
+  assert(fs.readFileSync(groups.find((g) => g.name === 'RWG').pre.luts[1], 'utf8').includes('__DEVICE__ float3 transform'));
   assert.strictEqual(ps.colorSpaceTimeline, 'DaVinci WG/Intermediate');
   assert.strictEqual(items[3].group.name, 'RWG');
   assert.strictEqual(by().i4.status, 'pending');
@@ -184,7 +189,11 @@ R.renderProxy = async (_p, _t, o) => {
   const prep = await service.prepareAnalysis(ids);
   assert.strictEqual(prep.mode, 'scene');
   assert(postDuringRender.slice(0, 3).every((e) => e === false), 'Post-Clip während Render aus');
-  assert(groups.every((g) => g.post.enabled[1] === true), 'Post-Clip danach wieder an');
+  const used = groups.filter((g) => ['C-Log2', 'C-Log3', 'S-Log3_cine', 'RWG'].includes(g.name));
+  assert(used.length === 4 && used.every((g) => g.post.enabled[1] === true), 'Post-Clip danach wieder an');
+  assert(prep.stills && Object.keys(prep.stills).length === ids.length && /^ag:\/\/app\/__still\/.+\.png$/.test(prep.stills.i1), JSON.stringify(prep.stills));
+  assert.strictEqual(timeline.tc, '01:00:00:00', 'Playhead nach den Standbildern zurück');
+  assert(timeline.tcLog.includes('00:57:37:00'), `Standbild in der Mitte des sichtbaren Bereichs: ${timeline.tcLog}`);
   assert(!fs.existsSync(path.join(HOME, 'Library', 'Application Support', 'AutoGrade', 'restore_post_clip.json')));
   assert.strictEqual(rs.markOut, 86799);
   assert.strictEqual(items[2].graph.labels[2], 'BAL', 'mit Vorlage bekommt auch der Kompakt-Clip den Node-Baum');
@@ -262,10 +271,101 @@ R.renderProxy = async (_p, _t, o) => {
   console.log('✓ Wiederherstellung nach Abbruch');
 
   const chk = await service.checkProject();
-  assert(chk.groups.length === 4 && chk.checks.every((c) => c.ok));
+  assert(chk.groups.length >= 17 && chk.checks.every((c) => c.ok));
   assert((await service.fixProject()).every((r) => r.ok));
   s = await service.resetClip('i2');
   assert.strictEqual(items[1].cdl['3'].Slope, '1 1 1');
   console.log('✓ Diagnose, Reset');
+
+  // ---------- Sicherheitsebene CST: unplausibles Bild → Rec.709-Gruppe, neu messen, markieren ----------
+  const frame = (fn) => {
+    const W = 64, H = 36, d = new Uint8ClampedArray(W * H * 4);
+    for (let y = 0; y < H; y++) for (let x = 0; x < W; x++) { const i = (y * W + x) * 4; const c = fn(x / W, y / H); d[i] = c[0] * 255; d[i + 1] = c[1] * 255; d[i + 2] = c[2] * 255; d[i + 3] = 255; }
+    return A.analyzeFrame(d, W, H, []);
+  };
+  const agg = (m) => A.aggregateClip([0, 10, 20].map((f) => ({ frame: 86500 + f, m })), { dynamicStops: 1, wbDriftThreshold: 0.15 });
+  const neon = frame((u, v) => (v < 0.4 ? [0, 1, 1] : u > 0.5 ? [1, 0.05, 0] : [0.3, 0.3, 0.3])); // wie Felix' Beispiel
+  const normal = frame((u, v) => (v < 0.4 ? [0.6, 0.72, 0.85] : [0.32 + 0.1 * u, 0.33, 0.34]));
+  s = await service.forgetAnalysis(['i2']);
+  await service.saveMeasurements([{ id: 'i2', m: agg(neon) }]);
+  let r = await service.applyCorrections();
+  assert.deepStrictEqual(r.reanalyze, ['i2']);
+  assert.strictEqual(items[1].group.name, 'Rec.709');
+  assert.strictEqual(items[1].color, 'Violet');
+  assert.strictEqual(r.items.find((x) => x.id === 'i2').status, 'pending');
+  await service.saveMeasurements([{ id: 'i2', m: agg(normal) }]);
+  r = await service.applyCorrections();
+  let i2 = r.items.find((x) => x.id === 'i2');
+  assert(!r.reanalyze.length && i2.status === 'check' && i2.flags.some((f) => f.code === 'cstFallback'), JSON.stringify(i2));
+  assert(Object.values(markers).some((m) => m.name === 'AutoGrade: prüfen' && m.color === 'Red'));
+  await service.saveMeasurements([{ id: 'i2', m: agg(neon) }]);
+  r = await service.applyCorrections();
+  i2 = r.items.find((x) => x.id === 'i2');
+  assert(!r.reanalyze.length && items[1].group.name === 'Rec.709' && i2.flags.some((f) => f.code === 'cst' && /Auch in Rec\.709/.test(f.text)), 'kein Ping-Pong');
+  s = await service.setCamera('i2', 'canon_c50');
+  assert.strictEqual(items[1].group.name, 'C-Log2', 'Handauswahl schlägt Fallback');
+  console.log('✓ CST-Sicherheitsebene: Rec.709-Fallback, Neumessung, Flag + Marker, kein Ping-Pong, Handauswahl gewinnt');
+
+  // ---------- Highlights im EXP-Node ----------
+  store.saveSettings({ strength: 0.8 });
+  const blown = frame((u, v) => (v < 0.35 ? [1, 1, 1] : [0.4 + 0.1 * u, 0.4, 0.4]));
+  await service.saveMeasurements([{ id: 'i2', m: agg(blown) }]);
+  r = await service.applyCorrections();
+  assert(/AutoGrade_HL_k\d+_a\d+\.cube$/.test(items[1].graph.luts[2]), `EXP-LUT ${items[1].graph.luts[2]}`);
+  assert(fs.readFileSync(items[1].graph.luts[2], 'utf8').includes('LUT_1D_SIZE 1024'));
+  assert(r.items.find((x) => x.id === 'i2').flags.some((f) => f.code === 'highlights'));
+  await service.saveMeasurements([{ id: 'i2', m: agg(normal) }]);
+  await service.applyCorrections();
+  assert(/Identity/.test(items[1].graph.luts[2]), 'ohne Überstrahlen: Highlights-LUT wieder neutral');
+  items[1].graph.luts[2] = '/Felix/eigene.cube';
+  await service.saveMeasurements([{ id: 'i2', m: agg(blown) }]);
+  r = await service.applyCorrections();
+  assert.strictEqual(items[1].graph.luts[2], '/Felix/eigene.cube', 'fremde LUT bleibt');
+  assert(r.items.find((x) => x.id === 'i2').corr.notes.some((n) => /fremde LUT/.test(n)));
+  items[1].graph.luts[2] = '';
+  console.log('✓ Highlight-Rolloff als 1D-LUT im EXP-Node, fremde LUT bleibt unangetastet');
+
+  // ---------- Rauschen: Flag + NR-Vorlage ----------
+  items[0].graph.labels[0] = 'NR';
+  const nrTpl = await service.createTemplate('nr');
+  assert(/NodeTree_NR\.drx$/.test(nrTpl.templatePath) && fs.existsSync(store.loadSettings().templatePath), 'beide Vorlagen bleiben');
+  s = await service.setLocked('i1', false);
+  s = await service.forgetAnalysis(['i1']);
+  await service.prepareAnalysis(['i1']);
+  const noisy = { ...agg(normal), noise: { ok: true, luma: 3.2, chroma: 2.4, blocks: 40 } };
+  let drx = 0; const orig = items[0].graph.ApplyGradeFromDRX;
+  items[0].graph.ApplyGradeFromDRX = async (f) => { drx++; assert(/NR\.drx$/.test(f)); return orig(f); };
+  await service.saveMeasurements([{ id: 'i1', m: noisy }]);
+  r = await service.applyCorrections();
+  const i1 = r.items.find((x) => x.id === 'i1');
+  const nf = i1.flags.find((f) => f.code === 'noise');
+  assert(nf && nf.rec.moEst === 'Better' && nf.rec.frames === 3 && nf.rec.luma === 8, JSON.stringify(nf));
+  assert(drx === 0 && !i1.flags.some((f) => f.code === 'nrApplied'), 'Baum kam nicht von AutoGrade → NR nur empfohlen');
+  assert.strictEqual(items[0].color, 'Teal');
+  // Clip, dessen Baum AutoGrade gesetzt hat (i3): NR-Variante wird angewendet, Korrektur danach gesetzt
+  let nrUsed = null; const g3 = items[2].graph, o3 = g3.ApplyGradeFromDRX;
+  g3.ApplyGradeFromDRX = async (f) => { nrUsed = f; return o3(f); };
+  await service.saveMeasurements([{ id: 'i3', m: { ...noisy } }]);
+  r = await service.applyCorrections();
+  assert(/NR\.drx$/.test(nrUsed) && r.items.find((x) => x.id === 'i3').flags.some((f) => f.code === 'nrApplied'));
+  assert(items[2].cdl['2'] && items[2].cdl['2'].Offset !== undefined, 'CDL nach der NR-Vorlage gesetzt');
+  nrUsed = null;
+  await service.applyCorrections();
+  assert.strictEqual(nrUsed, null, 'NR-Vorlage nur einmal');
+  console.log('✓ Rauschen: Flag mit NR-Empfehlung (Better, 3 Frames, niedriger Threshold), NR-Vorlage wo AutoGrade den Baum gesetzt hat');
+
+  // ---------- Bilder → sRGB, 8 Bit → Rec.709 ----------
+  const img = makeItem('i6', 86900, 86950, 'Sponsor_Logo.JPG', {}, [...TREE]);
+  const cam8 = makeItem('i7', 86950, 87000, 'MVI_0042.MP4', {}, [...TREE]);
+  (await cam8.GetMediaPoolItem()).GetClipProperty = async (k) => {
+    const p = { 'File Name': 'MVI_0042.MP4', 'File Path': '/media/MVI_0042.MP4', 'Video Codec': 'H.264', 'Bit Depth': '8' };
+    return k ? p[k] : p;
+  };
+  items.push(img, cam8);
+  s = await service.scan();
+  assert.strictEqual(img.group.name, 'sRGB');
+  assert.strictEqual(cam8.group.name, 'Rec.709');
+  assert(by().i7.flags.some((f) => f.code === 'eightBit' && /C-Log3/.test(f.text)));
+  console.log('✓ Bilder immer sRGB, 8-Bit-„Log“ → Rec.709 mit Hinweis');
   console.log('\nAlle Ablauftests bestanden.');
 })().catch((e) => { console.error(e); process.exit(1); });

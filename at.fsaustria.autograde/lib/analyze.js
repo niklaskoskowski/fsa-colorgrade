@@ -9,7 +9,7 @@
 })(typeof self !== 'undefined' ? self : this, function (CM) {
   'use strict';
 
-  const ANALYSIS_VERSION = 4;
+  const ANALYSIS_VERSION = 5;
   const HI_CUT = 0.88; // ab hier: Himmel/Spitzlichter – zählen nicht zur Motivbelichtung
   const ZONES = { sh: [0.04, 0.25], mid: [0.25, 0.6], hi: [0.6, 0.93] };
 
@@ -27,6 +27,8 @@
     let wSum = 0, sSum = 0, bright = 0;
     const zone = { sh: [0, 0, 0, 0], mid: [0, 0, 0, 0], hi: [0, 0, 0, 0] };
     let clipped = 0;
+    // Plausibilität des CST: Farbclipping, Neon-Sättigung, abgesoffene Tiefen
+    let colorClip = 0, neon = 0, crushed = 0;
 
     // neutrale Pixel (für Weißabgleich), linear 709
     let nr = 0, ng = 0, nb = 0, nCount = 0;
@@ -50,6 +52,9 @@
         histU[bin]++;
         wSum += wgt;
         if (mx >= 0.985) clipped++;
+        if (lum < 0.012) crushed++;
+        if (mx > 0.3 && mx - mn > 0.5 && (mx >= 0.985 || mn <= 0.01)) colorClip++;
+        if (mx > 0.15 && (mx - mn) / mx > 0.88) neon++;
         if (lum < HI_CUT) {
           // Motiv eher in Mitte/unterer Hälfte
           const vy = (y / h - 0.55) / 0.55;
@@ -147,6 +152,11 @@
       p98: histPct(0.98),
       p99: histPct(0.99),
       clipFrac: clipped / n,
+      colorClipFrac: colorClip / n,
+      neonFrac: neon / n,
+      crushFrac: crushed / n,
+      chP75: sats.length ? CM.percentile(sats, 0.75) : NaN,
+      chP95: sats.length ? CM.percentile(sats, 0.95) : NaN,
       neutral,
       neutralCount: grayWorld ? 0 : nCount,
       grayWorld,
@@ -253,6 +263,11 @@
       p99: CM.percentile(valid.map((s) => s.m.p99), 0.9),
       p01: CM.percentile(valid.map((s) => s.m.p01), 0.1),
       clipFrac: CM.median(valid.map((s) => s.m.clipFrac)),
+      colorClipFrac: medianOf(valid, 'colorClipFrac'),
+      neonFrac: medianOf(valid, 'neonFrac'),
+      crushFrac: medianOf(valid, 'crushFrac'),
+      chP75: medianOf(valid, 'chP75'),
+      chP95: medianOf(valid, 'chP95'),
       neutral,
       grayWorld,
       wbDrift,
@@ -262,6 +277,62 @@
       drifting,
       jumpFrame: (dynamic || drifting) && jump ? jump.frame : null,
       curve: valid.map((s, i) => [s.frame, +stops[i].toFixed(3)]),
+    };
+  }
+
+  function medianOf(valid, key) {
+    const v = valid.map((s) => s.m[key]).filter(Number.isFinite);
+    return v.length ? CM.median(v) : NaN;
+  }
+
+  /**
+   * Rauschen aus einem Standbild in voller Auflösung (8 Bit RGBA, Display).
+   * Residuum = Pixel minus Mittel der 8 Nachbarn, gemessen in den flachsten Blöcken der Mitten.
+   * Ergebnis in 8-Bit-Codewerten (Sigma). Textur hebt den Wert leicht an – daher die flachsten 15 %.
+   */
+  function measureNoise(data, w, h) {
+    const B = 16;
+    const Y = new Float32Array(w * h), Cb = new Float32Array(w * h), Cr = new Float32Array(w * h);
+    for (let i = 0, p = 0; p < w * h; p++, i += 4) {
+      const r = data[i], g = data[i + 1], b = data[i + 2];
+      Y[p] = 0.2126 * r + 0.7152 * g + 0.0722 * b;
+      Cb[p] = (b - Y[p]) / 1.8556;
+      Cr[p] = (r - Y[p]) / 1.5748;
+    }
+    const resid = (A, x, y) => {
+      const o = y * w + x;
+      return A[o] - (A[o - 1] + A[o + 1] + A[o - w] + A[o + w] + A[o - w - 1] + A[o - w + 1] + A[o + w - 1] + A[o + w + 1]) / 8;
+    };
+    const blocks = [];
+    for (let by = 1; by + B < h - 1; by += B) {
+      for (let bx = 1; bx + B < w - 1; bx += B) {
+        let sy = 0, syy = 0, sr = 0, scb = 0, scr = 0, grad = 0, n = 0, hi = 0;
+        for (let y = by; y < by + B; y++) {
+          for (let x = bx; x < bx + B; x++) {
+            const o = y * w + x, v = Y[o];
+            if (v > 245 || v < 8) hi++;
+            sy += v; syy += v * v;
+            const ry = resid(Y, x, y), rb = resid(Cb, x, y), rr = resid(Cr, x, y);
+            sr += ry * ry; scb += rb * rb; scr += rr * rr;
+            grad += Math.abs(Y[o + 1] - Y[o - 1]) + Math.abs(Y[o + w] - Y[o - w]);
+            n++;
+          }
+        }
+        const mean = sy / n;
+        if (hi > n * 0.02 || mean < 30 || mean > 210) continue;
+        // Fläche mit Verlauf: Gradient über den Block statt Pixelrauschen
+        const sd = Math.sqrt(Math.max(syy / n - mean * mean, 0));
+        blocks.push({ grad: grad / n, sd, y: Math.sqrt(sr / n / 1.125), c: Math.sqrt((scb + scr) / (2 * n) / 1.125) });
+      }
+    }
+    if (blocks.length < 12) return { ok: false, luma: NaN, chroma: NaN, blocks: blocks.length };
+    blocks.sort((a, b) => a.grad - b.grad);
+    const flat = blocks.slice(0, Math.max(6, Math.round(blocks.length * 0.15)));
+    return {
+      ok: true,
+      luma: +CM.median(flat.map((b) => b.y)).toFixed(3),
+      chroma: +CM.median(flat.map((b) => b.c)).toFixed(3),
+      blocks: flat.length,
     };
   }
 
@@ -284,5 +355,5 @@
     return [...new Set(out)];
   }
 
-  return { ANALYSIS_VERSION, analyzeFrame, aggregateClip, sampleFrames, wbLogs };
+  return { ANALYSIS_VERSION, analyzeFrame, aggregateClip, sampleFrames, wbLogs, measureNoise };
 });
