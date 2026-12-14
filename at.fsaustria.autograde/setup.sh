@@ -58,6 +58,12 @@ else
   COMMIT="$(git -C "$HERE" rev-parse HEAD 2>/dev/null || true)"
   if [[ -n "$COMMIT" ]]; then
     FILES="$(cd "$HERE" && git ls-files . | grep -v '^tests/' | sed 's/.*/"&"/' | paste -sd, -)"
+  else
+    # ohne Git (Download per curl): Stand von GitHub, Dateiliste aus dem Ordner
+    COMMIT="$(curl -fsSL -H 'User-Agent: AutoGrade-Setup' -H 'Accept: application/vnd.github.sha' https://api.github.com/repos/niklaskoskowski/fsa-colorgrade/commits/main 2>/dev/null | grep -E '^[0-9a-f]{40}$' || true)"
+    FILES="$(cd "$HERE" && find . -type f ! -path './tests/*' ! -name '.DS_Store' ! -name 'WorkflowIntegration.node' ! -path './models/*' | sed 's|^\./||; s/.*/"&"/' | paste -sd, -)"
+  fi
+  if [[ -n "$COMMIT" ]]; then
     printf '{"commit":"%s","date":"%s","files":[%s]}\n' "$COMMIT" "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$FILES" > "$DEST_ROOT/$ID/version.json"
   fi
   ok "Installiert: $DEST_ROOT/$ID"
