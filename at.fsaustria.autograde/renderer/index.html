@@ -1,0 +1,250 @@
+<!DOCTYPE html>
+<html lang="de">
+<head>
+  <meta charset="utf-8">
+  <meta http-equiv="Content-Security-Policy"
+        content="default-src 'self' blob: data:; script-src 'self' 'wasm-unsafe-eval' 'unsafe-eval' blob:; worker-src 'self' blob:; media-src 'self' blob:; img-src 'self' data: blob:; style-src 'self' 'unsafe-inline'; connect-src 'self' blob: data:">
+  <title>AutoGrade</title>
+  <link rel="stylesheet" href="styles.css">
+</head>
+<body>
+  <header class="top">
+    <div class="brand">
+      <span class="logo" aria-hidden="true"></span>
+      <div>
+        <h1>AutoGrade</h1>
+        <p id="ctx" class="muted">Verbinde mit Resolve …</p>
+      </div>
+    </div>
+    <div class="top-actions">
+      <span id="conn" class="dot" title="Verbindung"></span>
+      <button id="btnRescan" class="ghost" title="Timeline neu einlesen">↻ Einlesen</button>
+    </div>
+  </header>
+
+  <nav class="tabs" role="tablist">
+    <button role="tab" data-tab="clips" class="active">Clips</button>
+    <button role="tab" data-tab="look">Look</button>
+    <button role="tab" data-tab="settings">Einstellungen</button>
+    <button role="tab" data-tab="diag">Diagnose</button>
+  </nav>
+
+  <div id="warnings" class="warnings" hidden></div>
+
+  <main>
+    <!-- CLIPS -->
+    <section id="tab-clips" class="tab active">
+      <div class="toolbar">
+        <div class="btn-group">
+          <button id="btnAnalyzeNew" class="primary">Neue Clips analysieren <span id="cntPending" class="badge">0</span></button>
+          <button id="btnAnalyzeAll" class="ghost">Alle neu analysieren</button>
+          <button id="btnApply" class="ghost">Korrekturen neu berechnen</button>
+          <button id="btnAB" class="ghost" title="EXP/BAL/CONTRAST/SAT aller Clips aus- und einschalten">A/B: AUTO aus</button>
+          <button id="btnOrig" class="ghost" title="Alle Clips auf die Grade-Version von vor AutoGrade zurückschalten">Original-Versionen laden</button>
+          <button id="btnSetup" class="ghost" title="Projekt einstellen, Color Groups anlegen, Pre-/Post-Clip befüllen">Auto-Setup</button>
+        </div>
+        <div class="controls">
+          <div class="seg" id="segMode">
+            <button data-v="konservativ">Konservativ</button>
+            <button data-v="voll">Voll</button>
+          </div>
+          <label class="slider">Stärke
+            <input id="rngStrength" type="range" min="0" max="100" step="5">
+            <output id="outStrength">80 %</output>
+          </label>
+          <div class="seg" id="segWb" title="Weißabgleich-Ziel">
+            <button data-v="match">WB angleichen</button>
+            <button data-v="neutral">WB neutral</button>
+          </div>
+        </div>
+      </div>
+      <div class="filters" id="filters"></div>
+      <div class="list-head">
+        <span></span><span>Clip</span><span>Korrektur</span><span>BAL · Gruppe</span><span>Haut</span><span>Status</span><span></span>
+      </div>
+      <div id="list" class="list"></div>
+      <p id="empty" class="empty" hidden>Keine Clips in der Timeline.</p>
+    </section>
+
+    <!-- LOOK -->
+    <section id="tab-look" class="tab">
+      <div class="look-layout">
+        <div class="look-side">
+          <h2>Look-Preset</h2>
+          <div id="presets" class="presets"></div>
+          <h3>Intensität</h3>
+          <div class="seg" id="segIntensity">
+            <button data-v="50">50 %</button>
+            <button data-v="75">75 %</button>
+            <button data-v="100">100 %</button>
+          </div>
+          <div class="stack">
+            <button id="btnLookApply" class="primary">Look auf alle Clips anwenden</button>
+            <button id="btnLookRemove" class="ghost">Look entfernen</button>
+          </div>
+          <p class="muted small">Der Look wird als LUT in den Node <code>LOOK</code> jedes Clips gesetzt. Die automatische Korrektur
+            (AUTO_EXP / AUTO_WB) sitzt davor – Looks lassen sich also jederzeit tauschen, ohne neu zu analysieren.</p>
+        </div>
+        <div class="look-preview">
+          <div class="preview-wrap">
+            <canvas id="cvPreview" width="960" height="540"></canvas>
+            <input id="rngSplit" type="range" min="0" max="100" value="50" aria-label="Vorher/Nachher">
+            <span class="pv-label left">Vorher</span><span class="pv-label right">Nachher</span>
+          </div>
+          <div class="pv-strip" id="pvStrip"></div>
+          <p class="muted small">Vorschau = Näherung auf dem Analyse-Thumbnail (ohne Resolve-Tonemapping). Clip unten auswählen.</p>
+        </div>
+      </div>
+    </section>
+
+    <!-- EINSTELLUNGEN -->
+    <section id="tab-settings" class="tab">
+      <div class="cards">
+        <div class="card">
+          <h2>Farb-Pipeline</h2>
+          <div class="seg" id="segPipeline">
+            <button data-v="groups">Color Groups (FSA-Doku)</button>
+            <button data-v="rcm">Resolve Color Management</button>
+          </div>
+          <p class="muted small"><b>Color Groups:</b> Clips werden nach Kamera in die Gruppen der Doku einsortiert (C-Log2, RWG, S-Log3_cine …).
+            Jede Gruppe braucht Pre-Clip <code>CAM&gt;DWG</code> und Post-Clip <code>DWG&gt;709</code>. <b>RCM:</b> Eingangsfarbraum pro Clip, keine Gruppen.</p>
+          <label class="row check"><input data-key="assignGroups" type="checkbox"> Clips automatisch in Gruppen einsortieren</label>
+          <label class="row check"><input data-key="useVersions" type="checkbox"> Eigene Grade-Version „AutoGrade“ pro Clip (Original bleibt erhalten)</label>
+          <label class="row check"><input data-key="compactFallback" type="checkbox"> Ohne Node-Baum: Kompaktmodus (eine CDL in Node 1)</label>
+          <label class="row check"><input data-key="sceneReferredAnalysis" type="checkbox"> Szenenbezogen messen (Post-Clip beim Proxy kurz aus)</label>
+        </div>
+
+        <div class="card">
+          <h2>Node-Baum</h2>
+          <p id="tplStatus" class="muted">–</p>
+          <p class="small muted">AutoGrade schreibt per CDL nur in diese vier Nodes – alles andere (NR, TEMP, HDR, WARPER, CURVES, TRIM, PW, TEXTURE, FINAL) bleibt eure Handarbeit.
+            <b>BAL</b> braucht Gamma „Linear“, <b>SAT</b> Farbraum HSV mit Kanal 1 + 3 aus.</p>
+          <label class="row">Belichtung <input data-node="exp" type="text"></label>
+          <label class="row">Balance <input data-node="bal" type="text"></label>
+          <label class="row">Kontrast <input data-node="contrast" type="text"></label>
+          <label class="row">Sättigung <input data-node="sat" type="text"></label>
+          <label class="row">Look-LUT (optional) <input data-node="look" type="text"></label>
+          <div class="stack">
+            <button id="btnTplFind" class="primary">Node-Baum in der Gallery suchen</button>
+            <select id="selStill" aria-label="Gallery-Still"><option value="">Gallery-Still wählen …</option></select>
+            <button id="btnTplFile" class="ghost">Aus Datei (.dpx / .drx) …</button>
+            <button id="btnTplCreate" class="ghost">Aus Clip unter dem Playhead</button>
+            <button id="btnTplApply" class="ghost">Template auf Clips ohne Template anwenden</button>
+          </div>
+        </div>
+
+        <div class="card">
+          <h2>Regeln</h2>
+          <h3>Kontrast-Node</h3>
+          <div class="seg" id="segContrast">
+            <button data-v="fit">Kontrast + Pivot + Gamma</button>
+            <button data-v="pivot">Felix-strikt: nur Kontrast + Pivot</button>
+          </div>
+          <h3>Sättigungs-Node</h3>
+          <div class="seg" id="segSat">
+            <button data-v="hsv">HSV-Gain (Doku)</button>
+            <button data-v="cdl">CDL-Sättigung</button>
+          </div>
+          <p class="muted small">EXP, CONTRAST und SAT bekommen auf allen Kanälen denselben Wert – keine Farbverschiebung. Farbe ändert nur BAL (Gain).</p>
+        </div>
+
+        <div class="card">
+          <h2>Tonwerte</h2>
+          <label class="row">Mitten: Ziel Motiv-Luma
+            <input data-key="exposureTarget" type="number" min="0.25" max="0.6" step="0.01"></label>
+          <label class="row">Tiefen: Schwarzpunkt
+            <input data-key="blackTarget" type="number" min="0" max="0.1" step="0.005"></label>
+          <label class="row">Lichter: Weißpunkt
+            <input data-key="highlightTarget" type="number" min="0.8" max="1" step="0.01"></label>
+          <label class="row">Toleranz ohne Korrektur (Blenden)
+            <input data-key="deadbandStops" type="number" min="0" max="1" step="0.05"></label>
+        </div>
+
+        <div class="card">
+          <h2>Farbe</h2>
+          <label class="row">WB: Anteil Richtung Neutral (0–1)
+            <input data-key="wbNeutralBlend" type="number" min="0" max="1" step="0.05"></label>
+          <label class="row">Gewicht Hautton (0–1)
+            <input data-key="skinWeight" type="number" min="0" max="1" step="0.05"></label>
+          <label class="row check"><input data-key="satMatch" type="checkbox"> Sättigung zwischen Kameras angleichen</label>
+        </div>
+
+        <div class="card">
+          <h2>Erkennung</h2>
+          <label class="row">Samples pro Sekunde
+            <input data-key="sampleFps" type="number" min="0.5" max="6" step="0.5"></label>
+          <label class="row">Max. Samples pro Clip
+            <input data-key="maxSamplesPerClip" type="number" min="3" max="60" step="1"></label>
+          <label class="row">Lichtsprung ab (Blenden)
+            <input data-key="dynamicStops" type="number" min="0.3" max="4" step="0.1"></label>
+          <label class="row">WB-Drift ab (log2)
+            <input data-key="wbDriftThreshold" type="number" min="0.03" max="1" step="0.01"></label>
+          <label class="row">Proxy-Breite (px)
+            <input data-key="proxyWidth" type="number" min="320" max="1280" step="32"></label>
+        </div>
+
+        <div class="card">
+          <h2>Verhalten</h2>
+          <label class="row check"><input data-key="applyInputColorSpace" type="checkbox"> Eingangsfarbraum pro Kamera setzen</label>
+          <label class="row check"><input data-key="setClipColors" type="checkbox"> Clipfarben setzen</label>
+          <label class="row check"><input data-key="setMarkers" type="checkbox"> Marker bei Lichtsprung / WB-Drift</label>
+          <p class="muted small">Farben: <b class="c-ok">Grün</b> OK · <b class="c-dyn">Orange</b> Lichtsprung ·
+            <b class="c-drift">Gelb</b> WB-Drift · <b class="c-unk">Lila</b> Kamera unbekannt · <b class="c-tpl">Pink</b> kein Template</p>
+        </div>
+
+        <div class="card wide">
+          <h2>Kameraprofile</h2>
+          <p class="muted small">Regeln von oben nach unten, erste passende gewinnt. Felder <code>ext</code>, <code>codec</code>,
+            <code>camera</code>, <code>fileName</code>, <code>bin</code> sind reguläre Ausdrücke. <code>inputColorSpace</code> exakt wie in Resolve.</p>
+          <textarea id="txtProfiles" spellcheck="false" rows="16"></textarea>
+          <div class="btn-group">
+            <button id="btnProfilesSave" class="primary">Profile speichern</button>
+            <button id="btnProfilesReset" class="ghost">Standard wiederherstellen</button>
+            <span id="profilesMsg" class="muted small"></span>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- DIAGNOSE -->
+    <section id="tab-diag" class="tab">
+      <div class="cards">
+        <div class="card wide">
+          <h2>Projekt-Farbmanagement</h2>
+          <p class="muted small">Empfohlen: DaVinci YRGB Color Managed, Timeline DaVinci Wide Gamut/Intermediate, Ausgabe Rec.709 Gamma 2.4.
+            Achtung: Umstellen verändert bestehende Grades.</p>
+          <div class="btn-group">
+            <button id="btnCheck" class="ghost">Prüfen</button>
+            <button id="btnFix" class="ghost danger">Empfohlene Werte setzen</button>
+          </div>
+          <div id="checkOut" class="kv"></div>
+        </div>
+        <div class="card wide">
+          <h2>Clip unter dem Playhead</h2>
+          <p class="muted small">Zeigt Metadaten und Clip-Attribute – hilfreich, um Kameraprofile und Farbraum-Namen anzupassen.</p>
+          <button id="btnDump" class="ghost">Auslesen</button>
+          <pre id="dumpOut" class="pre"></pre>
+        </div>
+        <div class="card wide">
+          <h2>Protokoll</h2>
+          <pre id="logOut" class="pre"></pre>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <footer id="progress" class="progress" hidden>
+    <div class="bar"><span id="progBar"></span></div>
+    <span id="progText">…</span>
+    <button id="btnCancel" class="ghost small-btn">Abbrechen</button>
+  </footer>
+
+  <video id="video" muted playsinline preload="auto" hidden></video>
+  <canvas id="cvWork" hidden></canvas>
+
+  <script src="../lib/colormath.js"></script>
+  <script src="../lib/analyze.js"></script>
+  <script src="../lib/looks.js"></script>
+  <script type="module" src="app.js"></script>
+</body>
+</html>

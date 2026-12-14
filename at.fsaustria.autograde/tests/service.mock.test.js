@@ -1,0 +1,271 @@
+/* Ablauftest gegen ein Mock-Resolve: node tests/service.mock.test.js */
+'use strict';
+const assert = require('assert');
+const fs = require('fs');
+const os = require('os');
+const path = require('path');
+const HOME = fs.mkdtempSync(path.join(os.tmpdir(), 'ag-home-'));
+process.env.HOME = HOME;
+os.homedir = () => HOME;
+
+const R = require('../lib/resolve');
+const store = require('../lib/store');
+const service = require('../lib/service');
+const A = require('../lib/analyze');
+
+const TREE = ['NR', 'EXP', 'BAL', 'CONTRAST', 'SAT', 'TEMP', 'TRIM', 'LOOK', 'FINAL'];
+function makeGraph(labels) {
+  const luts = {}, enabled = {};
+  return {
+    labels, luts, enabled,
+    GetNumNodes: async () => labels.length,
+    GetNodeLabel: async (i) => labels[i - 1],
+    SetLUT: async (i, p) => { if (!fs.existsSync(p)) return false; luts[i] = p; return true; },
+    GetLUT: async (i) => luts[i] || '',
+    SetNodeEnabled: async (i, e) => { enabled[i] = e; return true; },
+    GetToolsInNode: async () => [],
+    ApplyGradeFromDRX: async () => { labels.splice(0, labels.length, ...TREE); return true; },
+  };
+}
+const postLog = [];
+function makeGroup(name) {
+  const post = makeGraph(['']), pre = makeGraph(['']);
+  const orig = post.SetNodeEnabled;
+  post.SetNodeEnabled = async (i, e) => { postLog.push(`${name}:${e}`); return orig(i, e); };
+  return { name, post, GetName: async () => name, pre, GetPreClipNodeGraph: async () => pre, GetPostClipNodeGraph: async () => post, GetClipsInTimeline: async () => [] };
+}
+const groups = ['C-Log2', 'C-Log3', 'S-Log3_cine'].map(makeGroup);
+groups[0].pre.luts[1] = 'Felix/eigener_CST.cube'; // schon von Hand eingerichtet → darf nicht überschrieben werden
+
+function makeItem(id, start, end, file, meta, labels) {
+  const graph = makeGraph(labels);
+  const props = { 'File Name': file, 'File Path': `/media/${file}`, 'Video Codec': 'H.265' };
+  const mpi = { GetUniqueId: async () => `mpi-${id}`, GetClipProperty: async (k) => (k ? props[k] : props), SetClipProperty: async () => true, GetMetadata: async () => meta };
+  const it = {
+    cdl: {}, graph, color: null, group: null,
+    GetMediaPoolItem: async () => mpi, GetStart: async () => start, GetEnd: async () => end,
+    GetUniqueId: async () => id, GetName: async () => file, GetClipEnabled: async () => true,
+    GetNodeGraph: async () => graph, GetSourceStartFrame: async () => 0,
+    versions: ['Version 1'], version: 'Version 1',
+    GetVersionNameList: async () => it.versions, GetCurrentVersion: async () => ({ versionName: it.version, versionType: 0 }),
+    AddVersion: async (n) => { it.versions.push(n); it.version = n; return true; },
+    LoadVersionByName: async (n) => { if (!it.versions.includes(n)) return false; it.version = n; return true; },
+    GetColorGroup: async () => it.group, AssignToColorGroup: async (g) => { it.group = g; return true; },
+    SetCDL: async (o) => { it.cdl[o.NodeIndex] = o; return true; },
+    SetClipColor: async (c) => { it.color = c; return true; }, ClearClipColor: async () => { it.color = null; return true; },
+  };
+  return it;
+}
+const items = [
+  makeItem('i1', 86400, 86500, 'C0001.MP4', { 'Camera Type': 'ILME-FX5' }, [...TREE]),
+  makeItem('i2', 86500, 86600, 'A_0001C059A260728_174153Z1_CANON.MXF', {}, [...TREE]),
+  makeItem('i3', 86600, 86700, 'MVI_0001.MP4', {}, ['']),
+  makeItem('i4', 86700, 86800, 'B004_B032_073067_001.R3D', {}, [...TREE]), // Gruppe RWG fehlt
+  makeItem('i5', 86800, 86900, 'foo.mov', {}, [...TREE]),                   // unbekannt
+];
+const overlay = makeItem('o1', 86450, 86470, 'C0002.MP4', { 'Camera Type': 'ILCE-7SM3' }, [...TREE]);
+
+// Gallery: Export schreibt Bild + Begleit-.drx; Format "drx" gibt es laut Doku nicht
+const mkAlbum = (name, stills) => ({
+  name, stills,
+  GetStills: async () => stills, GetLabel: async (st) => st.label,
+  ExportStills: async (list, dir, prefix, format) => {
+    if (format === 'drx') return false;
+    list.forEach((st, i) => {
+      fs.writeFileSync(path.join(dir, `${prefix}_1.${i + 1}.1.${format}`), 'img');
+      fs.writeFileSync(path.join(dir, `${prefix}_1.${i + 1}.1.drx`), `<Gallery>${st.labels.map((l) => `<Label>${l}</Label>`).join('')}</Gallery>`);
+    });
+    return true;
+  },
+  DeleteStills: async () => true,
+});
+const powerGrades = mkAlbum('PowerGrade 1', []);
+const current = mkAlbum('Stills 1', [{ label: 'Look Test', labels: ['Look'] }]);
+const gallery = {
+  GetGalleryPowerGradeAlbums: async () => [powerGrades], GetGalleryStillAlbums: async () => [current],
+  GetCurrentStillAlbum: async () => current, GetAlbumName: async (a) => a.name,
+};
+const markers = {};
+const ps = { colorScienceMode: 'davinciYRGB', colorSpaceTimeline: 'Rec.709 Gamma 2.4', timelineFrameRate: '25', timelineResolutionWidth: '3840', timelineResolutionHeight: '2160' };
+let page = 'edit';
+const timeline = {
+  GetName: async () => 'Main', GetTrackCount: async () => 2, GetIsTrackEnabled: async () => true,
+  GetItemListInTrack: async (_t, n) => (n === 1 ? items : [overlay]),
+  GetSetting: async (k) => ps[k], GetStartFrame: async () => 86400, GetMarkers: async () => markers,
+  AddMarker: async (f, color, name, note, d, cd) => { markers[f] = { color, name, customData: cd }; return true; },
+  DeleteMarkerAtFrame: async (f) => { delete markers[f]; return true; },
+  GetCurrentVideoItem: async () => items[0], GrabStill: async () => ({ label: '', labels: TREE }),
+};
+const project = {
+  GetName: async () => 'Testprojekt', GetCurrentTimeline: async () => timeline,
+  GetSetting: async (k) => ps[k], SetSetting: async (k, v) => { ps[k] = v; return true; },
+  GetColorGroupsList: async () => groups, AddColorGroup: async (n) => { const g = makeGroup(n); groups.push(g); return g; },
+  GetMediaPool: async () => ({ GetRootFolder: async () => ({ GetName: async () => 'Master', GetClipList: async () => [], GetSubFolderList: async () => [] }) }),
+  RefreshLUTList: async () => true,
+  GetGallery: async () => gallery,
+};
+R._setResolveForTests({ GetProjectManager: async () => ({ GetCurrentProject: async () => project }), GetCurrentPage: async () => page, OpenPage: async (p) => { page = p; return true; } });
+let rs = null, postDuringRender = null;
+R.renderProxy = async (_p, _t, o) => {
+  rs = o; postDuringRender = groups.map((g) => g.post.enabled[1]);
+  fs.mkdirSync(o.dir, { recursive: true });
+  const f = path.join(o.dir, `${o.name}.mp4`); fs.writeFileSync(f, 'x'); return f;
+};
+
+(async () => {
+  store.saveSettings({ lutDir: path.join(HOME, 'LUT', 'AutoGrade') });
+  let s = await service.scan();
+  const by = () => Object.fromEntries(s.items.map((x) => [x.id, x]));
+  assert.strictEqual(items[0].group.name, 'S-Log3_cine');
+  assert.strictEqual(items[1].group.name, 'C-Log2');
+  assert.strictEqual(items[2].group.name, 'C-Log3');
+  assert.strictEqual(by().i1.status, 'pending');
+  assert.strictEqual(by().i3.status, 'pending');
+  assert.strictEqual(by().i3.compact, true, 'unberührter Clip ohne Vorlage → Kompaktmodus');
+  assert.strictEqual(by().i4.status, 'nogroup');
+  assert.strictEqual(by().i5.status, 'unknown');
+  assert.deepStrictEqual(s.missingGroups, ['RWG']);
+  assert.deepStrictEqual(by().i1.visible, [[86400, 86450], [86470, 86500]]);
+  console.log('✓ Scan: Kameras → Color Groups, fehlende Gruppe erkannt, Sichtbarkeit');
+
+  const setup = await service.autoSetup();
+  s = setup.data;
+  const rep = Object.fromEntries(setup.groups.map((g) => [g.name, g]));
+  assert(rep.RWG.created && rep.RWG.pre === 'DCTL' && rep.RWG.post === 'DCTL');
+  assert.strictEqual(rep['C-Log2'].pre, 'vorhanden (nicht verändert)');
+  assert.strictEqual(groups[0].pre.luts[1], 'Felix/eigener_CST.cube');
+  assert(/AutoGrade_CAM_C-Log3_to_DWG\.dctl$/.test(groups[1].pre.luts[1]));
+  assert(/AutoGrade_DWG_to_Rec709_G22\.dctl$/.test(groups[1].post.luts[1]));
+  assert(fs.readFileSync(groups[3].pre.luts[1], 'utf8').includes('__DEVICE__ float3 transform'));
+  assert.strictEqual(ps.colorSpaceTimeline, 'DaVinci WG/Intermediate');
+  assert.strictEqual(items[3].group.name, 'RWG');
+  assert.strictEqual(by().i4.status, 'pending');
+  assert.strictEqual(setup.template.found, false, 'Gallery enthält noch keinen Node-Baum');
+  console.log('✓ Auto-Setup: Projekt, Gruppen anlegen, Pre-/Post-Clip per DCTL, Handarbeit bleibt unangetastet');
+
+  // Kompaktmodus: ohne Node-Baum landet alles als eine CDL in Node 1
+  await service.prepareAnalysis(['i3']);
+  assert.strictEqual(items[2].cdl['1'].Offset, '0 0 0');
+  {
+    const W = 64, H = 36, d = new Uint8ClampedArray(W * H * 4);
+    for (let i = 0; i < W * H; i++) { d[i * 4] = 0.3 * 1.04 * 255; d[i * 4 + 1] = 0.3 * 255; d[i * 4 + 2] = 0.3 * 0.96 * 255; d[i * 4 + 3] = 255; }
+    const m = A.analyzeFrame(d, W, H, []);
+    await service.saveMeasurements([{ id: 'i3', m: A.aggregateClip([0, 5, 10].map((f) => ({ frame: 86600 + f, m })), { dynamicStops: 1, wbDriftThreshold: 0.15 }) }]);
+  }
+  s = await service.applyCorrections();
+  const cc = items[2].cdl['1'];
+  assert(by().i3.status === 'ok' && new Set(cc.Offset.split(' ')).size === 3 && new Set(cc.Slope.split(' ')).size === 1, JSON.stringify(cc));
+  console.log('✓ Kompaktmodus: Belichtung + Balance + Kontrast + Sättigung als eine CDL');
+
+  // Felix' Weg: Node-Baum liegt als Still in der Gallery → Plugin findet und übernimmt ihn selbst
+  powerGrades.stills.push({ label: '', labels: ['Irgendwas'] }, { label: '', labels: TREE });
+  const found = await service.findTemplateInGallery();
+  assert(found.found && found.verified === true && /PowerGrade 1\/2/.test(found.source), JSON.stringify(found));
+  assert(fs.readFileSync(found.templatePath, 'utf8').includes('CONTRAST'));
+  assert.strictEqual(fs.readdirSync(path.dirname(found.templatePath)).length, 1);
+  const list = await service.listGalleryStills();
+  assert(list.length === 3 && list[0].kind === 'PowerGrade');
+  await service.useGalleryStill(list[1].id);
+  // … oder als exportierte Datei: .dpx gewählt → gleichnamige .drx daneben wird genommen
+  const exp = fs.mkdtempSync(path.join(os.tmpdir(), 'ag-exp-'));
+  fs.writeFileSync(path.join(exp, 'NodeTree_1.1.1.dpx'), 'img');
+  fs.writeFileSync(path.join(exp, 'NodeTree_1.1.1.drx'), '<Gallery><Label>EXP</Label><Label>BAL</Label><Label>CONTRAST</Label><Label>SAT</Label></Gallery>');
+  assert.strictEqual((await service.useTemplateFile(path.join(exp, 'NodeTree_1.1.1.dpx'))).verified, true);
+  await assert.rejects(service.useTemplateFile(path.join(exp, 'fehlt.dpx')).catch((e) => { throw e; }).then(() => {}, (e) => { assert(/keine gleichnamige|ENOENT|nicht gefunden/.test(e.message)); throw e; }));
+  console.log('✓ Node-Baum aus der Gallery (automatisch gefunden) und aus exportierter .dpx/.drx');
+
+  const tpl = await service.createTemplate();
+  assert(fs.existsSync(tpl.templatePath) && tpl.hasLook);
+  s = await service.scan();
+  assert.strictEqual(by().i3.status, 'notemplate');
+  console.log('✓ Template-Export (DRX) aus Standard-Node-Baum');
+
+  const ids = s.items.filter((x) => ['pending', 'notemplate'].includes(x.status)).map((x) => x.id);
+  const prep = await service.prepareAnalysis(ids);
+  assert.strictEqual(prep.mode, 'scene');
+  assert(postDuringRender.slice(0, 3).every((e) => e === false), 'Post-Clip während Render aus');
+  assert(groups.every((g) => g.post.enabled[1] === true), 'Post-Clip danach wieder an');
+  assert(!fs.existsSync(path.join(HOME, 'Library', 'Application Support', 'AutoGrade', 'restore_post_clip.json')));
+  assert.strictEqual(rs.markOut, 86799);
+  assert.strictEqual(items[2].graph.labels[2], 'BAL', 'mit Vorlage bekommt auch der Kompakt-Clip den Node-Baum');
+  assert.strictEqual(items[0].cdl['2'].Offset, '0 0 0');
+  assert(/Identity/.test(items[0].graph.luts[8]));
+  console.log('✓ Analyse-Vorbereitung: Template, Neutralisieren, szenenbezogenes Proxy (Post-Clip aus/an)');
+
+  const mk = (lum, cast, dyn) => {
+    const W = 64, H = 36, d = new Uint8ClampedArray(W * H * 4);
+    for (let i = 0; i < W * H; i++) { d[i * 4] = lum * cast[0] * 255; d[i * 4 + 1] = lum * 255; d[i * 4 + 2] = lum * cast[2] * 255; d[i * 4 + 3] = 255; }
+    const m = A.analyzeFrame(d, W, H, []);
+    const m2 = dyn ? A.analyzeFrame(d.map((v, i) => (i % 4 === 3 ? 255 : v * 0.25)), W, H, []) : m;
+    return A.aggregateClip([m, m, m, m2, m2, m2].map((x, i) => ({ frame: 86400 + i * 10, m: x })), { dynamicStops: 1, wbDriftThreshold: 0.15 });
+  };
+  await service.saveMeasurements([
+    { id: 'i1', m: mk(0.3, [1.03, 1, 0.97]), thumb: 'data:x' }, { id: 'i2', m: mk(0.45, [0.97, 1, 1.04]) },
+    { id: 'i3', m: mk(0.5, [1, 1, 1], true) }, { id: 'i4', m: mk(0.4, [1, 1, 1]) }, { id: 'o1', m: mk(0.4, [1, 1, 1]) },
+  ]);
+  s = await service.applyCorrections();
+  assert.strictEqual(by().i1.status, 'ok');
+  assert.strictEqual(by().i3.status, 'dynamic');
+  const c1 = items[0].cdl;
+  assert(+c1['2'].Offset.split(' ')[0] > 0, 'EXP: Offset');
+  assert.strictEqual(c1['2'].Slope, '1 1 1');
+  assert(c1['3'].Slope !== '1 1 1' && c1['3'].Offset === '0 0 0', 'BAL: nur Gain');
+  assert(new Set(c1['4'].Slope.split(' ')).size === 1, 'CONTRAST: farbneutral');
+  assert(new Set(c1['5'].Slope.split(' ')).size === 1 && c1['5'].Saturation === '1', 'SAT: HSV-Gain');
+  assert(!c1['1'] && !c1['6'], 'NR/TEMP unangetastet');
+  assert.strictEqual(items[0].color, 'Green');
+  assert.strictEqual(items[2].color, 'Orange');
+  assert.strictEqual(items[4].color, 'Purple');
+  assert.strictEqual(Object.values(markers).length, 1);
+  await service.applyCorrections();
+  assert.strictEqual(Object.values(markers).length, 1);
+  assert(items[0].version === 'AutoGrade' && items[0].versions.length === 2 && items[4].versions.length === 1, 'eigene Version nur bei bearbeiteten Clips');
+  const ro = await service.restoreOriginal(['i1']);
+  assert(ro.restored === 1 && items[0].version === 'Version 1');
+  await service.applyCorrections();
+  assert(items[0].version === 'AutoGrade' && items[0].versions.length === 2, 'vorhandene Version wird geladen, nicht doppelt angelegt');
+  console.log('✓ Korrektur per CDL in EXP / BAL / CONTRAST / SAT, Clipfarben, Marker, eigene Grade-Version');
+
+  store.saveSettings({ contrastMode: 'pivot', satMethod: 'cdl' });
+  await service.applyCorrections();
+  assert.strictEqual(items[0].cdl['4'].Power, '1.000000 1.000000 1.000000');
+  assert(items[1].cdl['5'].Slope === '1 1 1');
+  console.log('✓ Felix-strikt: nur Kontrast + Pivot; alternative Sättigung per CDL');
+
+  s = await service.scan();
+  assert(!s.items.some((x) => x.status === 'pending'));
+  console.log('✓ Cache: analysierte Clips bleiben erledigt');
+
+  const ab = await service.setAutoEnabled(false);
+  assert(ab.clips >= 4 && items[0].graph.enabled[2] === false && items[0].graph.enabled[1] === undefined);
+  await service.setAutoEnabled(true);
+  assert.strictEqual(items[0].graph.enabled[5], true);
+  console.log('✓ A/B: AUTO-Nodes aus/an');
+
+  s = await service.setLocked('i1', true);
+  const before = JSON.stringify(items[0].cdl);
+  store.saveSettings({ strength: 0.3 });
+  await service.applyCorrections();
+  assert.strictEqual(JSON.stringify(items[0].cdl), before);
+  console.log('✓ Gesperrte Clips bleiben unangetastet');
+
+  const lr = await service.applyLook('summer_track', 75);
+  assert(lr.applied >= 3 && /summer_track_75\.cube$/.test(items[1].graph.luts[8]));
+  console.log('✓ Look-LUT im LOOK-Node');
+
+  // Abgebrochener Lauf: Restore-Datei → Post-Clip wird beim nächsten Scan wieder eingeschaltet
+  groups[0].post.enabled[1] = false;
+  store.writeJson(path.join(store.ROOT, 'restore_post_clip.json'), [{ group: 'C-Log2', nodes: [1] }]);
+  s = await service.scan();
+  assert.strictEqual(groups[0].post.enabled[1], true);
+  assert(s.warnings.some((w) => /unterbrochen/.test(w)));
+  console.log('✓ Wiederherstellung nach Abbruch');
+
+  const chk = await service.checkProject();
+  assert(chk.groups.length === 4 && chk.checks.every((c) => c.ok));
+  assert((await service.fixProject()).every((r) => r.ok));
+  s = await service.resetClip('i2');
+  assert.strictEqual(items[1].cdl['3'].Slope, '1 1 1');
+  console.log('✓ Diagnose, Reset');
+  console.log('\nAlle Ablauftests bestanden.');
+})().catch((e) => { console.error(e); process.exit(1); });

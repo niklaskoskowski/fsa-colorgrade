@@ -1,0 +1,239 @@
+/* Node-Tests der Kernlogik: node tests/core.test.js */
+'use strict';
+const assert = require('assert');
+const CM = require('../lib/colormath');
+const A = require('../lib/analyze');
+const { computeCorrections } = require('../lib/correction');
+const Looks = require('../lib/looks');
+const { detectCamera, DEFAULT_PROFILES } = require('../lib/cameras');
+const { DEFAULT_SETTINGS } = require('../lib/store');
+
+let passed = 0;
+const t = (name, fn) => { fn(); passed++; console.log('✓', name); };
+
+// DI Roundtrip
+t('DaVinci Intermediate roundtrip', () => {
+  for (const x of [0, 0.001, 0.0026, 0.01, 0.18, 1, 10, 100]) {
+    assert(Math.abs(CM.diDecode(CM.diEncode(x)) - x) < 1e-6 * Math.max(1, x), `x=${x}`);
+  }
+  assert(Math.abs(CM.diEncode(0.36) - CM.diEncode(0.18) - CM.STOP_DI) < 0.003);
+});
+
+t('Matrizen: Weiß bleibt Weiß', () => {
+  const w = CM.apply3(CM.M709_TO_DWG, [1, 1, 1]);
+  w.forEach((v) => assert(Math.abs(v - 1) < 1e-6));
+  const sumL = CM.DWG_LUMA.reduce((a, b) => a + b, 0);
+  assert(Math.abs(sumL - 1) < 1e-6);
+});
+
+t('Rot liegt bei ~103°, Hauttonlinie zwischen Rot und Gelb', () => {
+  const [, cb, cr] = CM.rgbToYCbCr(1, 0, 0);
+  assert(Math.abs(CM.vectorAngle(cb, cr) - 103) < 1.5);
+  const [, cb2, cr2] = CM.rgbToYCbCr(1, 1, 0);
+  assert(Math.abs(CM.vectorAngle(cb2, cr2) - 167) < 1.5);
+});
+
+// Synthetisches Bild: Graukarte mit Farbstich
+function makeFrame(w, h, base, cast, face) {
+  const d = new Uint8ClampedArray(w * h * 4);
+  for (let y = 0; y < h; y++) for (let x = 0; x < w; x++) {
+    const i = (y * w + x) * 4;
+    const v = base * (0.7 + 0.6 * (x / w));
+    let rgb = [v * cast[0], v * cast[1], v * cast[2]];
+    if (face && x > w * 0.4 && x < w * 0.6 && y > h * 0.3 && y < h * 0.7) rgb = face;
+    d[i] = rgb[0] * 255; d[i + 1] = rgb[1] * 255; d[i + 2] = rgb[2] * 255; d[i + 3] = 255;
+  }
+  return d;
+}
+
+t('Analyse erkennt Unterbelichtung und warmen Stich', () => {
+  const W = 160, H = 90;
+  const frame = makeFrame(W, H, 0.25, [1.04, 1.0, 0.94]);
+  const m = A.analyzeFrame(frame, W, H, []);
+  assert(m.lum < 0.3 && m.lum > 0.2, `lum ${m.lum}`);
+  assert(m.neutral && m.neutral[0] > m.neutral[2], 'warm erkannt');
+
+  const agg = A.aggregateClip([0, 10, 20, 30, 40].map((f) => ({ frame: f, m })), DEFAULT_SETTINGS);
+  assert(agg.ok && !agg.dynamic && !agg.drifting);
+
+  const s = { ...DEFAULT_SETTINGS, wbMode: 'neutral', strength: 1, mode: 'voll' };
+  const c = computeCorrections([{ id: 'a', camera: 'x', m: agg }], s).get('a');
+  assert(c.exposureStops > 0.5, `exp ${c.exposureStops}`);
+  // R runter, B hoch
+  assert(c.wbGains[0] < 0 && c.wbGains[2] > 0, `wb ${c.wbGains}`);
+  // Nach Anwendung der Gains ist das Neutral (in DWG) wieder grau
+  const n = CM.apply3(CM.M709_TO_DWG, agg.neutral).map((v, i) => v * Math.pow(2, c.wbGains[i]));
+  assert(Math.abs(Math.log2(n[0] / n[1])) < 0.02 && Math.abs(Math.log2(n[2] / n[1])) < 0.02, `n ${n}`);
+  assert(/^1\.0\d+ 0\.9\d+ |^0\.9\d+ /.test(c.cdl.bal.Slope) && c.cdl.exp.Offset.split(' ').every((v) => +v > 0));
+});
+
+t('Konservativ begrenzt stärker als voll', () => {
+  const W = 160, H = 90;
+  const m = A.analyzeFrame(makeFrame(W, H, 0.08, [1, 1, 1]), W, H, []);
+  const agg = A.aggregateClip([0, 5, 10].map((f) => ({ frame: f, m })), DEFAULT_SETTINGS);
+  const k = computeCorrections([{ id: 'a', camera: 'x', m: agg }], { ...DEFAULT_SETTINGS, strength: 1 }).get('a');
+  const v = computeCorrections([{ id: 'a', camera: 'x', m: agg }], { ...DEFAULT_SETTINGS, strength: 1, mode: 'voll' }).get('a');
+  assert(k.exposureStops <= 1.0001 && v.exposureStops > k.exposureStops, `${k.exposureStops} / ${v.exposureStops}`);
+});
+
+t('Lichtsprung (draußen → drinnen) wird als dynamisch markiert', () => {
+  const W = 120, H = 68;
+  const bright = A.analyzeFrame(makeFrame(W, H, 0.6, [1, 1, 1]), W, H, []);
+  const dark = A.analyzeFrame(makeFrame(W, H, 0.12, [1, 1, 1]), W, H, []);
+  const samples = [bright, bright, bright, dark, dark, dark].map((m, i) => ({ frame: 100 + i * 12, m }));
+  const agg = A.aggregateClip(samples, DEFAULT_SETTINGS);
+  assert(agg.dynamic, `range ${agg.expRange}`);
+  assert.strictEqual(agg.jumpFrame, 136);
+});
+
+t('WB-Drift (Auto-WB) wird erkannt', () => {
+  const W = 120, H = 68;
+  const ms = [1.0, 1.0, 1.15, 1.3, 1.45, 1.6].map((k) => A.analyzeFrame(makeFrame(W, H, 0.4, [k, 1, 1 / k]), W, H, []));
+  const agg = A.aggregateClip(ms.map((m, i) => ({ frame: i * 10, m })), DEFAULT_SETTINGS);
+  assert(!agg.dynamic && agg.drifting, `drift ${agg.wbDrift}`);
+});
+
+t('Hautton zu gelb → Korrektur Richtung Magenta (G runter)', () => {
+  const W = 160, H = 90;
+  const yellowSkin = [0.78, 0.66, 0.42];
+  const frame = makeFrame(W, H, 0.4, [1, 1, 1], yellowSkin);
+  const m = A.analyzeFrame(frame, W, H, [{ x: 0.35, y: 0.2, w: 0.3, h: 0.6 }]);
+  assert(m.skin && m.skin.angle > 130, `angle ${m.skin && m.skin.angle}`);
+  const agg = A.aggregateClip([0, 5, 10].map((f) => ({ frame: f, m })), DEFAULT_SETTINGS);
+  const c = computeCorrections([{ id: 'a', camera: 'x', m: agg }],
+    { ...DEFAULT_SETTINGS, strength: 1, skinWeight: 1, wbMode: 'neutral' }).get('a');
+  assert(c.wbGains[1] < Math.max(c.wbGains[0], c.wbGains[2]), `wb ${c.wbGains}`);
+  assert(c.notes.some((n) => /Hautton/.test(n)));
+});
+
+t('Kameraabgleich: WB-Ziel = Median, Sättigung pro Kamera', () => {
+  const W = 120, H = 68;
+  const mk = (cast, sat) => {
+    const m = A.analyzeFrame(makeFrame(W, H, 0.4, cast), W, H, []);
+    const agg = A.aggregateClip([0, 5, 10].map((f) => ({ frame: f, m })), DEFAULT_SETTINGS);
+    agg.sat = sat;
+    return agg;
+  };
+  const clips = [
+    { id: 's1', camera: 'sony', m: mk([1.05, 1, 0.95], 0.10) },
+    { id: 's2', camera: 'sony', m: mk([1.05, 1, 0.95], 0.10) },
+    { id: 'c1', camera: 'canon', m: mk([0.95, 1, 1.08], 0.13) },
+  ];
+  const r = computeCorrections(clips, { ...DEFAULT_SETTINGS, strength: 1, wbNeutralBlend: 0 });
+  assert(Math.abs(r.get('s1').wbGains[0]) < 0.02, 'Mehrheit bleibt');
+  assert(r.get('c1').wbGains[0] > 0.03, 'Ausreißer wird angeglichen');
+  assert(r.get('c1').saturation < 1 && r.get('s1').saturation >= 1);
+});
+
+t('Looks: Identität bei 0 %, 33er Cube, Mittelgrau bleibt nahe', () => {
+  const cube = Looks.buildCube('summer_track', 0, 9).trim().split('\n');
+  const data = cube.filter((l) => /^[\d.]/.test(l));
+  assert.strictEqual(data.length, 9 ** 3);
+  assert.strictEqual(data[1], '0.125000 0.000000 0.000000');
+  const full = Looks.buildCube('summer_track', 100);
+  assert(full.split('\n').filter((l) => /^[\d.]/.test(l)).length === 33 ** 3);
+  for (const id of Object.keys(Looks.PRESETS)) {
+    const g = Looks.applyLook(Looks.PRESETS[id], [Looks.PIVOT, Looks.PIVOT, Looks.PIVOT]);
+    g.forEach((v) => assert(Math.abs(v - Looks.PIVOT) < 0.03, `${id} ${g}`));
+    // Schwarz und Weiß bleiben im Bereich, Kontrast steigt
+    const hi = Looks.applyLook(Looks.PRESETS[id], [0.55, 0.55, 0.55]);
+    assert(hi[1] > 0.55 && hi[1] < 1);
+  }
+});
+
+t('Kameraerkennung', () => {
+  const d = (o) => detectCamera({ fileName: '', filePath: '', codec: '', camera: '', bin: '', ...o }, DEFAULT_PROFILES);
+  assert.strictEqual(d({ fileName: 'A001_C003_0612AB.R3D' }).profile.id, 'red');
+  assert.strictEqual(d({ fileName: 'A001C012_250612XY_CANON.MP4' }).profile.id, 'canon_c50');
+  assert.strictEqual(d({ fileName: 'MVI_0042.MP4' }).profile.id, 'canon_r8');
+  assert.strictEqual(d({ fileName: 'C0007.MP4', camera: 'ILCE-7SM3' }).profile.id, 'sony_a7s3');
+  assert.strictEqual(d({ fileName: 'C0007.MP4', bin: 'Tag1/FX5' }).profile.id, 'sony_fx5');
+  assert.strictEqual(d({ fileName: 'C0007.MXF', codec: 'Sony X-OCN LT' }).profile.id, 'sony_xocn');
+  assert.strictEqual(d({ fileName: 'C0007.MP4' }).profile.id, 'sony_generic');
+  assert.strictEqual(d({ fileName: 'DJI_0001.MP4' }).group, 'D-LogM');
+  assert.strictEqual(d({ fileName: 'foo.mov' }).profile, null);
+  assert.strictEqual(d({ fileName: 'A_0001C059A260728_174153Z1_CANON.MXF' }).group, 'C-Log2');
+});
+
+t('Sample-Verteilung über sichtbare Bereiche', () => {
+  const f = A.sampleFrames([[100, 150], [200, 300]], 25, 2, 16);
+  assert(f.length >= 5 && f.every((x) => (x >= 100 && x < 150) || (x >= 200 && x < 300)));
+});
+
+t('Flaches Bild: CONTRAST-CDL hebt Kontrast, Mitte bleibt, keine Farbverschiebung', () => {
+  const { applyToDI } = require('../lib/correction');
+  const W = 160, H = 90;
+  const d = new Uint8ClampedArray(W * H * 4);
+  for (let i = 0; i < W * H; i++) { const v = 0.25 + 0.45 * ((i % W) / W); d[i * 4] = d[i * 4 + 1] = d[i * 4 + 2] = v * 255; d[i * 4 + 3] = 255; }
+  const m = A.analyzeFrame(d, W, H, []);
+  const agg = A.aggregateClip([0, 5, 10].map((f) => ({ frame: f, m })), DEFAULT_SETTINGS);
+  for (const contrastMode of ['fit', 'pivot']) {
+    const c = computeCorrections([{ id: 'a', camera: 'x', m: agg }], { ...DEFAULT_SETTINGS, strength: 1, mode: 'voll', contrastMode }).get('a');
+    assert(c.contrast > 1.05, `${contrastMode} contrast ${c.contrast}`);
+    if (contrastMode === 'pivot') assert.strictEqual(c.power, 1);
+    const [s1, s2, s3] = c.cdl.contrast.Slope.split(' ');
+    assert(s1 === s2 && s2 === s3);
+    const mid = applyToDI([c.pivot - c.num.expOffset, c.pivot - c.num.expOffset, c.pivot - c.num.expOffset], c);
+    assert(Math.abs(mid[1] - c.pivot) < 0.005, `Pivot bleibt: ${mid[1]} vs ${c.pivot}`);
+    assert(Math.abs(mid[0] - mid[2]) < 1e-6);
+    const blk = CM.diEncode(CM.displayToScene(0.25)) * 0.85;
+    assert(applyToDI([blk, blk, blk], c)[0] > 0, 'kein Schwarz-Abriss unterhalb der Bildtiefen');
+  }
+});
+
+t('Szenen-Proxy (DWG/DI) wird exakt ins Display-Modell umgerechnet', () => {
+  const g = Math.round(CM.diEncode(0.18) * 255);
+  const px = CM.diFrameToDisplay(new Uint8ClampedArray([g, g, g, 255]));
+  assert(Math.abs(px[0] / 255 - CM.sceneToDisplay(0.18)) < 0.01 && px[0] === px[1] && px[1] === px[2]);
+  assert(Math.abs(CM.displayToStops(px[0] / 255)) < 0.06);
+});
+
+t('Gegenlicht: Himmel zählt nicht zur Motivbelichtung', () => {
+  const W = 160, H = 90;
+  const d = new Uint8ClampedArray(W * H * 4);
+  for (let y = 0; y < H; y++) for (let x = 0; x < W; x++) {
+    const v = y < H * 0.5 ? 0.98 : 0.3; const i = (y * W + x) * 4;
+    d[i] = d[i + 1] = d[i + 2] = v * 255; d[i + 3] = 255;
+  }
+  const m = A.analyzeFrame(d, W, H, []);
+  assert(Math.abs(m.subj - 0.3) < 0.02, `subj ${m.subj}`);
+  const agg = A.aggregateClip([0, 5, 10].map((f) => ({ frame: f, m })), DEFAULT_SETTINGS);
+  const c = computeCorrections([{ id: 'a', camera: 'x', m: agg }], { ...DEFAULT_SETTINGS, strength: 1 }).get('a');
+  assert(c.exposureStops > 0, `Motiv wird aufgehellt, nicht abgedunkelt: ${c.exposureStops}`);
+});
+
+t('CST: Hersteller-Mittelgrau wird zu 18 %, Grau bleibt neutral, DCTL = JS-Mathematik', () => {
+  const CST = require('../lib/cst');
+  const mid = { slog3: 420 / 1023, logc3: 0.391, logc4: 0.2784, log3g10: 1 / 3, vlog: 0.423, flog2: 0.391, bmdfilm5: 0.3836, dlog: 0.399, clog2: 0.398, clog3: 0.343 };
+  for (const k in mid) assert(Math.abs(CST.CURVES[k].js(mid[k]) - 0.18) < 0.002, k);
+  for (const g of Object.keys(CST.GROUP_CST)) {
+    const w = CST.camToDI(g)([0.45, 0.45, 0.45]);
+    assert(Math.abs(w[0] - w[1]) < 1e-6 && Math.abs(w[1] - w[2]) < 1e-6, g);
+    const d = CST.build.camDctl(g);
+    assert(d.includes('__DEVICE__ float3 transform') && !/NaN|undefined/.test(d), g);
+    // DCTL-Rumpf als JS ausführen und mit der JS-Kurve vergleichen
+    const body = CST.CURVES[CST.lookup(g).curve].dctl.replace(/(\d)f\b/g, '$1').replace(/_powf/g, 'Math.pow').replace(/_expf/g, 'Math.exp').replace(/_fmaxf/g, 'Math.max');
+    const fn = new Function('x', body);
+    for (const x of [0.02, 0.1, 0.16, 0.3, 0.5, 0.8]) assert(Math.abs(fn(x) - CST.CURVES[CST.lookup(g).curve].js(x)) < 2e-6 * Math.max(1, Math.abs(fn(x))), `${g} @${x}`);
+  }
+  const grey = CM.diEncode(0.18);
+  const o = CST.diToDisplay([grey, grey, grey]);
+  assert(o[0] > 0.38 && o[0] < 0.46 && Math.abs(o[0] - o[2]) < 1e-9);
+  assert(CST.supports('c-log2') && !CST.supports('GoPro'));
+});
+
+t('Kompakt-CDL entspricht den vier Einzel-Nodes (für Grau exakt)', () => {
+  const { applyToDI } = require('../lib/correction');
+  const W = 160, H = 90;
+  const m = A.analyzeFrame(makeFrame(W, H, 0.3, [1, 1, 1]), W, H, []);
+  const agg = A.aggregateClip([0, 5, 10].map((f) => ({ frame: f, m })), DEFAULT_SETTINGS);
+  const c = computeCorrections([{ id: 'a', camera: 'x', m: agg }], { ...DEFAULT_SETTINGS, strength: 1, wbMode: 'neutral' }).get('a');
+  const sl = +c.cdl.compact.Slope.split(' ')[0], of = c.cdl.compact.Offset.split(' ').map(Number), pw = +c.cdl.compact.Power.split(' ')[0];
+  for (const x of [0.2, 0.35, 0.5]) {
+    const ref = applyToDI([x, x, x], c);
+    const cmp = of.map((o) => Math.pow(Math.max(x * sl + o, 0), pw));
+    cmp.forEach((v, i) => assert(Math.abs(v - ref[i]) < 0.004, `${x}: ${v} vs ${ref[i]}`));
+  }
+});
+
+console.log(`\n${passed} Tests bestanden.`);

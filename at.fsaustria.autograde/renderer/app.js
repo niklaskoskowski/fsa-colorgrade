@@ -1,0 +1,584 @@
+/*
+ * AutoGrade – Panel (Renderer)
+ */
+const { Analyze, Looks } = window;
+const api = (ch, ...a) => window.ag.invoke(ch, ...a);
+const $ = (s, el = document) => el.querySelector(s);
+const $$ = (s, el = document) => [...el.querySelectorAll(s)];
+
+const STATUS = {
+  ok: 'OK', dynamic: 'Lichtsprung', drift: 'WB-Drift', unknown: 'Kamera?', nogroup: 'Gruppe fehlt', notemplate: 'Kein Template',
+  pending: 'Offen', locked: 'Gesperrt', error: 'Fehler',
+};
+const FILTERS = ['all', 'pending', 'ok', 'dynamic', 'drift', 'unknown', 'nogroup', 'notemplate', 'locked', 'error'];
+
+const app = {
+  data: null,
+  settings: null,
+  filter: 'all',
+  selected: null,
+  busy: false,
+  faceDetector: undefined,
+  look: { preset: 'summer_track', intensity: 75 },
+  previewId: null,
+};
+
+// ---------------- Hilfen ----------------
+
+function log(msg) {
+  const el = $('#logOut');
+  const line = `[${new Date().toLocaleTimeString()}] ${msg}`;
+  el.textContent = `${line}\n${el.textContent}`.slice(0, 20000);
+}
+
+let toastTimer;
+function toast(msg, err = false) {
+  let el = $('.toast');
+  if (!el) { el = document.createElement('div'); el.className = 'toast'; document.body.appendChild(el); }
+  el.classList.toggle('err', err);
+  el.textContent = msg;
+  clearTimeout(toastTimer);
+  toastTimer = setTimeout(() => el.remove(), err ? 9000 : 4500);
+  log(msg);
+}
+
+function setBusy(b, text) {
+  app.busy = b;
+  $('#progress').hidden = !b;
+  if (text) $('#progText').textContent = text;
+  if (!b) $('#progBar').style.width = '0';
+  $$('button').forEach((x) => {
+    if (x.id === 'btnCancel' || x.closest('.tabs') || x.closest('.pv-strip')) return;
+    x.disabled = b;
+  });
+}
+
+function setProgress(done, total, text) {
+  if (text) $('#progText').textContent = text;
+  if (total) $('#progBar').style.width = `${Math.min(100, (done / total) * 100)}%`;
+}
+
+async function task(label, fn) {
+  if (app.busy) return;
+  setBusy(true, label);
+  try {
+    return await fn();
+  } catch (e) {
+    toast(e.message || String(e), true);
+  } finally {
+    setBusy(false);
+  }
+}
+
+const fmtEv = (v) => `<b>${v > 0 ? '+' : ''}${(v ?? 0).toFixed(2)}</b>`;
+function tintDot(g) {
+  if (!g) return '';
+  // log2-Gains → Vorschaufarbe der Farbverschiebung
+  const k = 2.2;
+  const col = g.map((v) => Math.round(128 * Math.pow(2, v * k))).map((v) => Math.max(0, Math.min(255, v)));
+  return `<i class="tint" style="background:rgb(${col.join(',')})" title="R ${g[0]} / G ${g[1]} / B ${g[2]}"></i>`;
+}
+const fmtStops = (v) => (v == null ? '–' : `${v > 0 ? '+' : ''}${v.toFixed(2)} EV`);
+const esc = (s) => String(s ?? '').replace(/[&<>"]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
+
+// ---------------- Daten ----------------
+
+async function rescan() {
+  const d = await api('scan');
+  setData(d);
+  return d;
+}
+
+function setData(d) {
+  app.data = d;
+  $('#ctx').textContent = `${d.project} · ${d.timeline} · ${d.items.length} Clips · ${d.fps} fps · ${d.pipeline === 'groups' ? 'Color Groups' : 'RCM'}`;
+  const w = $('#warnings');
+  w.hidden = !d.warnings.length;
+  w.innerHTML = d.warnings.map((x) => `<div>⚠ ${esc(x)}</div>`).join('');
+  $('#tplStatus').textContent = d.templatePath ? `Vorlage: ${d.templatePath.split('/').pop()}` : 'Keine Vorlage – unberührte Clips werden im Kompaktmodus korrigiert (eine CDL in Node 1).';
+  $('#btnSetup').classList.toggle('primary', !!(d.missingGroups && d.missingGroups.length));
+  $('#btnSetup').classList.toggle('ghost', !(d.missingGroups && d.missingGroups.length));
+  renderList();
+  renderPreviewStrip();
+}
+
+// ---------------- Clipliste ----------------
+
+function counts() {
+  const c = Object.fromEntries(FILTERS.map((f) => [f, 0]));
+  for (const it of app.data?.items || []) { c.all++; c[it.status] = (c[it.status] || 0) + 1; }
+  return c;
+}
+
+function renderFilters() {
+  const c = counts();
+  const label = { all: 'Alle', ...STATUS };
+  $('#filters').innerHTML = FILTERS.filter((f) => f === 'all' || c[f])
+    .map((f) => `<button class="chip ${app.filter === f ? 'active' : ''}" data-f="${f}">${f === 'all' ? '' : `<i class="s-${f}"></i>`}${label[f]} ${c[f]}</button>`)
+    .join('');
+  $('#cntPending').textContent = c.pending;
+}
+
+function wbSwatch(g) {
+  if (!g) return '–';
+  const col = (v) => `rgba(${v > 0 ? '255,255,255' : '0,0,0'},${Math.min(0.9, Math.abs(v) * 2.5).toFixed(2)})`;
+  return `<span class="wbsw" title="R ${g[0]} / G ${g[1]} / B ${g[2]} (log2)">
+    <b style="background:#d33;box-shadow:inset 0 0 0 9px ${col(g[0])}"></b>
+    <b style="background:#3b3;box-shadow:inset 0 0 0 9px ${col(g[1])}"></b>
+    <b style="background:#36e;box-shadow:inset 0 0 0 9px ${col(g[2])}"></b></span>`;
+}
+
+function profileOptions(it) {
+  const ps = app.settings?.profiles || [];
+  const auto = `<option value="">Auto${!it.manualCamera && it.camera ? ` · ${esc(it.cameraLabel)}` : ''}</option>`;
+  return auto + ps.map((p) => `<option value="${esc(p.id)}" ${it.manualCamera === p.id ? 'selected' : ''}>${esc(p.label)}</option>`).join('');
+}
+
+function renderList() {
+  renderFilters();
+  const items = (app.data?.items || []).filter((x) => app.filter === 'all' || x.status === app.filter);
+  $('#empty').hidden = !!items.length;
+  $('#list').innerHTML = items.map((it) => {
+    const m = it.m, c = it.corr;
+    const skin = m && m.skin ? `${m.skin.angle.toFixed(0)}°` : '–';
+    const notes = [
+      c?.notes?.join(' · '),
+      m && m.dynamic ? `Belichtung schwankt ${m.expRange.toFixed(1)} EV` : '',
+      m && m.drifting ? `WB-Drift ${m.wbDrift.toFixed(2)}` : '',
+      m && !m.ok ? m.reason : '',
+    ].filter(Boolean).join(' · ');
+    return `<div class="row-clip ${app.selected === it.id ? 'sel' : ''}" data-id="${esc(it.id)}">
+      <div class="thumb" style="${it.thumb ? `background-image:url('${it.thumb}')` : ''}"><span>V${it.track}</span></div>
+      <div class="info">
+        <div class="name" title="${esc(it.fileName)}">${esc(it.name)}</div>
+        <div class="sub"><select data-act="camera" title="Kamera / Eingangsfarbraum">${profileOptions(it)}</select></div>
+        ${notes ? `<div class="notes" title="${esc(notes)}">${esc(notes)}</div>` : ''}
+      </div>
+      <div class="num tonal">${c && c.contrast != null ? `
+        <span><em>EXP</em>${fmtEv(c.exposureStops)}<u>EV</u></span>
+        <span><em>CONTRAST</em><b>${c.contrast.toFixed(2)}</b><u>${c.power !== 1 ? `γ ${c.power.toFixed(2)}` : ''}</u></span>
+        <span><em>SAT</em><b>${c.saturation.toFixed(2)}</b><u></u></span>` : '–'}</div>
+      <div class="num col-wb">${wbSwatch(c?.wbGains)}<small>${it.group ? esc(it.group) : ''}${it.compact ? ' · 1 Node' : ''}</small></div>
+      <div class="num col-skin" title="Hautton-Winkel (Linie: 123°)">${skin}</div>
+      <div class="status"><i class="s-${it.status}"></i>${STATUS[it.status] || it.status}</div>
+      <div class="actions">
+        <button class="icon" data-act="reanalyze" title="Neu analysieren">⟳</button>
+        <button class="icon ${it.locked ? 'on' : ''}" data-act="lock" title="${it.locked ? 'Entsperren' : 'Sperren (AutoGrade fasst den Clip nicht mehr an)'}">${it.locked ? '🔒' : '🔓'}</button>
+        <button class="icon" data-act="reset" title="AUTO-Korrektur zurücksetzen">↺</button>
+      </div>
+    </div>`;
+  }).join('');
+}
+
+// ---------------- Analyse ----------------
+
+async function getFaceDetector() {
+  if (app.faceDetector !== undefined) return app.faceDetector;
+  try {
+    const vision = await import('../vendor/mediapipe/vision_bundle.mjs');
+    const fileset = await vision.FilesetResolver.forVisionTasks(new URL('../vendor/mediapipe/wasm', location.href).href);
+    app.faceDetector = await vision.FaceDetector.createFromOptions(fileset, {
+      baseOptions: { modelAssetPath: new URL('../models/blaze_face_short_range.tflite', location.href).href, delegate: 'CPU' },
+      runningMode: 'IMAGE',
+      minDetectionConfidence: 0.55,
+    });
+    log('Gesichtserkennung aktiv (MediaPipe).');
+  } catch (e) {
+    app.faceDetector = null;
+    log(`Gesichtserkennung nicht verfügbar – Hauttöne werden übersprungen (${e.message}). setup.sh ausführen.`);
+  }
+  return app.faceDetector;
+}
+
+function seek(video, t) {
+  return new Promise((resolve, reject) => {
+    const timer = setTimeout(() => { cleanup(); reject(new Error('Seek-Timeout')); }, 5000);
+    const onSeeked = () => { cleanup(); resolve(); };
+    const cleanup = () => { clearTimeout(timer); video.removeEventListener('seeked', onSeeked); };
+    video.addEventListener('seeked', onSeeked);
+    video.currentTime = t;
+  });
+}
+
+async function analyze(ids) {
+  if (!ids.length) { toast('Nichts zu analysieren.'); return; }
+  app.cancelled = false;
+  await task('Bereite Analyse vor …', async () => {
+    const prep = await api('prepareAnalysis', ids);
+    if (prep.skipped?.length) toast(`${prep.skipped.length} Clip(s) ohne Template übersprungen – Template in den Einstellungen anlegen.`, true);
+    if (!prep.clips.length) { await rescan(); return; }
+
+    log(prep.mode === 'scene' ? 'Messung szenenbezogen (DWG/Intermediate, Post-Clip der Gruppen war für das Proxy aus).' : 'Messung über die Ausgabe (Display) – Näherung für das Tonemapping.');
+    setProgress(0, 1, 'Lade Proxy …');
+    const blob = await (await fetch(prep.proxyUrl)).blob();
+    const url = URL.createObjectURL(blob);
+    const video = $('#video');
+    try {
+      video.src = url;
+      await new Promise((res, rej) => {
+        video.onloadeddata = res;
+        video.onerror = () => rej(new Error('Proxy-Video kann nicht gelesen werden.'));
+      });
+      const W = 320, H = Math.max(2, Math.round((W * video.videoHeight) / video.videoWidth));
+      const cv = $('#cvWork');
+      cv.width = W; cv.height = H;
+      const ctx = cv.getContext('2d', { willReadFrequently: true });
+      const thumbCv = document.createElement('canvas');
+      thumbCv.width = 256; thumbCv.height = Math.round((256 * H) / W);
+      const tctx = thumbCv.getContext('2d');
+      const detector = await getFaceDetector();
+
+      const batch = [];
+      let k = 0;
+      for (const clip of prep.clips) {
+        if (app.cancelled) throw new Error('Abgebrochen.');
+        setProgress(k, prep.clips.length, `Analysiere ${k + 1}/${prep.clips.length}: ${clip.name}`);
+        const frames = Analyze.sampleFrames(clip.intervals, prep.fps, prep.settings.sampleFps, prep.settings.maxSamplesPerClip);
+        const samples = [];
+        let thumb = null;
+        for (let i = 0; i < frames.length; i++) {
+          const t = (frames[i] - prep.markIn + 0.5) / prep.fps;
+          if (t < 0 || t > video.duration) continue;
+          await seek(video, t);
+          ctx.drawImage(video, 0, 0, W, H);
+          const img = ctx.getImageData(0, 0, W, H);
+          if (prep.mode === 'scene') { window.ColorMath.diFrameToDisplay(img.data); ctx.putImageData(img, 0, 0); }
+          let faces = [];
+          if (detector) {
+            try {
+              const r = detector.detect(cv);
+              faces = (r.detections || []).map((d) => ({
+                x: d.boundingBox.originX / W, y: d.boundingBox.originY / H,
+                w: d.boundingBox.width / W, h: d.boundingBox.height / H,
+              }));
+            } catch (_) { /* einzelnes Frame ignorieren */ }
+          }
+          samples.push({ frame: frames[i], m: Analyze.analyzeFrame(img.data, W, H, faces) });
+          if (i === Math.floor(frames.length / 2)) {
+            tctx.drawImage(cv, 0, 0, thumbCv.width, thumbCv.height);
+            thumb = thumbCv.toDataURL('image/jpeg', 0.72);
+          }
+        }
+        const m = Analyze.aggregateClip(samples, prep.settings);
+        batch.push({ id: clip.id, m, thumb });
+        k++;
+        if (batch.length >= 10) await api('saveMeasurements', batch.splice(0));
+      }
+      if (batch.length) await api('saveMeasurements', batch);
+      setProgress(1, 1, 'Wende Korrekturen an …');
+      setData(await api('applyCorrections', {}));
+      const c = counts();
+      toast(`Fertig: ${prep.clips.length} Clips analysiert · ${c.ok} OK · ${c.dynamic} Lichtsprung · ${c.drift} WB-Drift.`);
+    } finally {
+      video.removeAttribute('src');
+      video.load();
+      URL.revokeObjectURL(url);
+    }
+  });
+}
+
+// ---------------- Look ----------------
+
+function renderPresets() {
+  $('#presets').innerHTML = Object.entries(Looks.PRESETS).map(([id, p]) =>
+    `<button class="preset ${app.look.preset === id ? 'active' : ''}" data-preset="${id}"><b>${esc(p.label)}</b><span>${esc(p.description)}</span></button>`,
+  ).join('');
+  $$('#segIntensity button').forEach((b) => b.classList.toggle('active', Number(b.dataset.v) === app.look.intensity));
+}
+
+function renderPreviewStrip() {
+  const items = (app.data?.items || []).filter((x) => x.thumb).slice(0, 48);
+  if (!app.previewId || !items.find((x) => x.id === app.previewId)) app.previewId = items[0]?.id || null;
+  $('#pvStrip').innerHTML = items.map((x) =>
+    `<button class="${x.id === app.previewId ? 'active' : ''}" data-pv="${esc(x.id)}" style="background-image:url('${x.thumb}')" title="${esc(x.name)}"></button>`).join('');
+  drawPreview();
+}
+
+const pvCache = { id: null, img: null };
+async function drawPreview() {
+  const cv = $('#cvPreview');
+  const ctx = cv.getContext('2d');
+  const it = app.data?.items.find((x) => x.id === app.previewId);
+  if (!it || !it.thumb) {
+    ctx.fillStyle = '#000'; ctx.fillRect(0, 0, cv.width, cv.height);
+    ctx.fillStyle = '#666'; ctx.font = '16px -apple-system'; ctx.textAlign = 'center';
+    ctx.fillText('Nach der ersten Analyse erscheint hier eine Vorschau.', cv.width / 2, cv.height / 2);
+    return;
+  }
+  if (pvCache.id !== it.id) {
+    pvCache.img = await new Promise((res) => { const i = new Image(); i.onload = () => res(i); i.src = it.thumb; });
+    pvCache.id = it.id;
+  }
+  const img = pvCache.img;
+  cv.width = img.naturalWidth; cv.height = img.naturalHeight;
+  ctx.drawImage(img, 0, 0);
+  const src = ctx.getImageData(0, 0, cv.width, cv.height);
+  const dst = ctx.createImageData(cv.width, cv.height);
+  Looks.previewImageData(src.data, dst.data, app.look.preset, app.look.intensity);
+  const split = Math.round((Number($('#rngSplit').value) / 100) * cv.width);
+  const after = new ImageData(dst.data, cv.width, cv.height);
+  ctx.putImageData(after, 0, 0, split, 0, cv.width - split, cv.height);
+  ctx.fillStyle = 'rgba(255,255,255,.85)';
+  ctx.fillRect(split - 1, 0, 2, cv.height);
+}
+
+// ---------------- Einstellungen ----------------
+
+function fillSettings() {
+  const s = app.settings;
+  $$('[data-key]').forEach((el) => {
+    const v = s[el.dataset.key];
+    if (el.type === 'checkbox') el.checked = !!v; else el.value = v;
+  });
+  $$('#segMode button').forEach((b) => b.classList.toggle('active', b.dataset.v === s.mode));
+  $$('#segWb button').forEach((b) => b.classList.toggle('active', b.dataset.v === s.wbMode));
+  for (const [id, key] of [['#segPipeline', 'pipeline'], ['#segContrast', 'contrastMode'], ['#segSat', 'satMethod']]) {
+    $$(`${id} button`).forEach((b) => b.classList.toggle('active', b.dataset.v === s[key]));
+  }
+  $$('[data-node]').forEach((el) => { el.value = s.nodes[el.dataset.node] || ''; });
+  $('#rngStrength').value = Math.round(s.strength * 100);
+  $('#outStrength').textContent = `${Math.round(s.strength * 100)} %`;
+  $('#txtProfiles').value = JSON.stringify(s.profiles, null, 2);
+  app.look = { ...s.look };
+  renderPresets();
+}
+
+async function saveSettings(patch, recompute = false) {
+  app.settings = await api('saveSettings', patch);
+  if (recompute && app.data?.items.some((x) => x.m && x.m.ok)) {
+    await task('Berechne Korrekturen neu …', async () => setData(await api('applyCorrections', {})));
+  }
+}
+
+// ---------------- Diagnose ----------------
+
+async function checkProject() {
+  const r = await api('checkProject');
+  $('#checkOut').innerHTML = `<span class="h">Einstellung</span><span class="h">Aktuell</span><span class="h">Empfohlen</span><span></span>` +
+    r.checks.map((c) => `<span title="${esc(c.key)}">${esc(c.key)}</span><span title="${esc(c.have)}">${esc(c.have ?? '–')}</span><span title="${esc(c.want)}">${esc(c.want)}</span><span>${c.ok ? '✓' : '✗'}</span>`).join('') +
+    (r.groups.length ? `<span class="h">Color Group</span><span class="h">Pre-Clip-Nodes</span><span class="h">Post-Clip-Nodes</span><span></span>` +
+      r.groups.map((g) => `<span>${esc(g.name)} (${g.clips} Clips)</span><span>${g.pre}</span><span>${g.post}</span><span>${g.pre && g.post ? '✓' : '✗'}</span>`).join('') : '');
+}
+
+// ---------------- Events ----------------
+
+function bind() {
+  $$('.tabs button').forEach((b) => b.addEventListener('click', () => {
+    $$('.tabs button').forEach((x) => x.classList.toggle('active', x === b));
+    $$('.tab').forEach((t) => t.classList.toggle('active', t.id === `tab-${b.dataset.tab}`));
+    if (b.dataset.tab === 'look') drawPreview();
+  }));
+
+  $('#btnRescan').addEventListener('click', () => task('Lese Timeline …', rescan));
+  $('#btnAnalyzeNew').addEventListener('click', () =>
+    analyze(app.data.items.filter((x) => x.status === 'pending' || x.status === 'notemplate').map((x) => x.id)));
+  $('#btnAnalyzeAll').addEventListener('click', async () => {
+    const ids = app.data.items.filter((x) => !['locked', 'unknown', 'nogroup'].includes(x.status)).map((x) => x.id);
+    if (!ids.length) return;
+    if (!confirm(`${ids.length} Clips komplett neu analysieren?`)) return;
+    await task('Setze Analyse zurück …', async () => setData(await api('forgetAnalysis', ids)));
+    await analyze(ids);
+  });
+  $('#btnApply').addEventListener('click', () => task('Berechne Korrekturen …', async () => setData(await api('applyCorrections', {}))));
+  $('#btnCancel').addEventListener('click', () => { app.cancelled = true; api('cancel'); });
+
+  $('#segMode').addEventListener('click', (e) => {
+    const v = e.target.dataset?.v; if (!v) return;
+    $$('#segMode button').forEach((b) => b.classList.toggle('active', b.dataset.v === v));
+    saveSettings({ mode: v }, true);
+  });
+  $('#segWb').addEventListener('click', (e) => {
+    const v = e.target.dataset?.v; if (!v) return;
+    $$('#segWb button').forEach((b) => b.classList.toggle('active', b.dataset.v === v));
+    saveSettings({ wbMode: v }, true);
+  });
+  for (const [id, key, recompute] of [['#segPipeline', 'pipeline', false], ['#segContrast', 'contrastMode', true], ['#segSat', 'satMethod', true]]) {
+    $(id).addEventListener('click', async (e) => {
+      const v = e.target.dataset?.v; if (!v) return;
+      $$(`${id} button`).forEach((b) => b.classList.toggle('active', b.dataset.v === v));
+      await saveSettings({ [key]: v }, recompute);
+      if (key === 'pipeline') { await task('Lese Timeline …', rescan); checkProject().catch(() => {}); }
+    });
+  }
+  $$('[data-node]').forEach((el) => el.addEventListener('change', async () => {
+    await saveSettings({ nodes: { [el.dataset.node]: el.value.trim() } });
+    await task('Lese Timeline …', rescan);
+  }));
+  $('#btnSetup').addEventListener('click', async () => {
+    if (!confirm('Auto-Setup: Projekt auf DaVinci YRGB + Timeline DaVinci WG/Intermediate stellen, fehlende Color Groups anlegen und deren Pre-/Post-Clip befüllen?\n\nBereits eingerichtete Gruppen-Nodes bleiben unverändert.')) return;
+    await task('Auto-Setup …', async () => {
+      const r = await api('autoSetup');
+      setData(r.data);
+      const bad = r.project.filter((x) => !x.ok).map((x) => `${x.key} (ist: ${x.have})`);
+      const lines = r.groups.map((g) => `${g.name}${g.created ? ' (neu)' : ''}: Pre ${g.pre} · Post ${g.post}`);
+      lines.forEach((l) => log(`Auto-Setup · ${l}`));
+      const fail = r.groups.filter((g) => /fehlgeschlagen|kein |keine |nicht angelegt/.test(`${g.pre} ${g.post}`));
+      const tpl = r.template.found ? (r.template.source ? ` Node-Baum: ${r.template.source}.` : '') : ' Kein Node-Baum in der Gallery gefunden – Kompaktmodus aktiv.';
+      toast(`Auto-Setup fertig: ${r.groups.length} Gruppen.` + tpl + (fail.length ? ` Von Hand nötig: ${fail.map((g) => g.name).join(', ')} (Details im Protokoll).` : '') +
+        (bad.length ? ` Projekteinstellung nicht übernommen: ${bad.join(', ')}.` : ''), !!(fail.length || bad.length));
+      checkProject().catch(() => {});
+    });
+  });
+  $('#btnOrig').addEventListener('click', async () => {
+    if (!confirm('Alle nicht gesperrten Clips auf ihre Grade-Version von vor AutoGrade zurückschalten? Die AutoGrade-Version bleibt erhalten.')) return;
+    await task('Lade Original-Versionen …', async () => {
+      const r = await api('restoreOriginal', null);
+      setData(r.data);
+      toast(`${r.restored} Clips auf die Original-Version geschaltet.`);
+    });
+  });
+  let autoOn = true;
+  $('#btnAB').addEventListener('click', () => task('Schalte AUTO-Nodes …', async () => {
+    autoOn = !autoOn;
+    const r = await api('setAutoEnabled', autoOn);
+    $('#btnAB').textContent = autoOn ? 'A/B: AUTO aus' : 'A/B: AUTO an';
+    toast(`AUTO-Nodes ${r.enabled ? 'ein' : 'aus'} (${r.clips} Clips).`);
+  }));
+  $('#rngStrength').addEventListener('input', (e) => { $('#outStrength').textContent = `${e.target.value} %`; });
+  $('#rngStrength').addEventListener('change', (e) => saveSettings({ strength: Number(e.target.value) / 100 }, true));
+
+  $('#filters').addEventListener('click', (e) => {
+    const b = e.target.closest('[data-f]'); if (!b) return;
+    app.filter = b.dataset.f; renderList();
+  });
+
+  $('#list').addEventListener('click', async (e) => {
+    const row = e.target.closest('.row-clip'); if (!row) return;
+    const id = row.dataset.id;
+    const act = e.target.closest('[data-act]')?.dataset.act;
+    if (act === 'reanalyze') {
+      await task('…', async () => setData(await api('forgetAnalysis', [id])));
+      await analyze([id]);
+    } else if (act === 'lock') {
+      const it = app.data.items.find((x) => x.id === id);
+      await task('…', async () => setData(await api('setLocked', id, !it.locked)));
+    } else if (act === 'reset') {
+      await task('Setze zurück …', async () => setData(await api('resetClip', id)));
+    } else if (!act) {
+      app.selected = id; app.previewId = id; renderList();
+    }
+  });
+  $('#list').addEventListener('change', async (e) => {
+    if (e.target.dataset.act !== 'camera') return;
+    const id = e.target.closest('.row-clip').dataset.id;
+    await task('Setze Kamera …', async () => setData(await api('setCamera', id, e.target.value || null)));
+  });
+
+  // Look
+  $('#presets').addEventListener('click', (e) => {
+    const b = e.target.closest('[data-preset]'); if (!b) return;
+    app.look.preset = b.dataset.preset; renderPresets(); drawPreview();
+  });
+  $('#segIntensity').addEventListener('click', (e) => {
+    const v = Number(e.target.dataset?.v); if (!v) return;
+    app.look.intensity = v; renderPresets(); drawPreview();
+  });
+  $('#rngSplit').addEventListener('input', drawPreview);
+  $('#pvStrip').addEventListener('click', (e) => {
+    const b = e.target.closest('[data-pv]'); if (!b) return;
+    app.previewId = b.dataset.pv; renderPreviewStrip();
+  });
+  $('#btnLookApply').addEventListener('click', () => task('Setze Look …', async () => {
+    const r = await api('applyLook', app.look.preset, app.look.intensity);
+    toast(`Look gesetzt auf ${r.applied} Clips${r.missing ? ` · ${r.missing} ohne LOOK-Node` : ''}${r.failed ? ` · ${r.failed} fehlgeschlagen` : ''}.`, !!r.failed);
+  }));
+  $('#btnLookRemove').addEventListener('click', () => task('Entferne Look …', async () => {
+    const r = await api('applyLook', 'none', 0);
+    toast(`Look entfernt (${r.applied} Clips).`);
+  }));
+
+  // Einstellungen
+  $$('[data-key]').forEach((el) => el.addEventListener('change', () => {
+    const v = el.type === 'checkbox' ? el.checked : Number(el.value);
+    if (el.type !== 'checkbox' && !Number.isFinite(v)) return;
+    const recompute = ['exposureTarget', 'blackTarget', 'highlightTarget', 'deadbandStops', 'wbNeutralBlend', 'skinWeight', 'satMatch'].includes(el.dataset.key);
+    saveSettings({ [el.dataset.key]: v }, recompute);
+  }));
+  $('#btnProfilesSave').addEventListener('click', async () => {
+    try {
+      const p = JSON.parse($('#txtProfiles').value);
+      if (!Array.isArray(p) || p.some((x) => !x.id || !x.label)) throw new Error('Jedes Profil braucht id und label.');
+      for (const x of p) for (const re of Object.values(x.match || {})) new RegExp(re, 'i');
+      await saveSettings({ profiles: p });
+      $('#profilesMsg').textContent = 'Gespeichert. „Einlesen“ wendet die Regeln an.';
+    } catch (e) {
+      $('#profilesMsg').textContent = `Fehler: ${e.message}`;
+    }
+  });
+  $('#btnProfilesReset').addEventListener('click', async () => {
+    if (!confirm('Kameraprofile auf Standard zurücksetzen?')) return;
+    await saveSettings({ profiles: null });
+    fillSettings();
+  });
+  const tplMsg = (r) => `Node-Baum übernommen (${r.source})` + (r.verified === true ? ' – EXP/BAL/CONTRAST/SAT gefunden.' : r.verified === false ? ' – Achtung: die Labels EXP/BAL/CONTRAST/SAT wurden darin nicht gefunden.' : '.');
+  const loadStills = async () => {
+    const list = await api('listGalleryStills');
+    $('#selStill').innerHTML = '<option value="">Gallery-Still wählen …</option>' + list.map((x) =>
+      `<option value="${esc(x.id)}">${esc(x.kind)} · ${esc(x.album)} · #${x.index}${x.label ? ` · ${esc(x.label)}` : ''}</option>`).join('');
+  };
+  $('#selStill').addEventListener('focus', () => loadStills().catch((e) => toast(e.message, true)));
+  $('#selStill').addEventListener('change', (e) => {
+    const id = e.target.value; if (!id) return;
+    task('Übernehme Still …', async () => { const r = await api('useGalleryStill', id); toast(tplMsg(r), r.verified === false); await rescan(); });
+  });
+  $('#btnTplFind').addEventListener('click', () => task('Durchsuche Gallery …', async () => {
+    const r = await api('findTemplateInGallery');
+    toast(r.found ? tplMsg(r) : `Kein Still mit den Nodes EXP/BAL/CONTRAST/SAT gefunden (${r.checked} geprüft). Still in der Liste wählen oder Datei angeben.`, !r.found);
+    await rescan();
+  }));
+  $('#btnTplFile').addEventListener('click', () => task('Lese Datei …', async () => {
+    const r = await api('pickTemplateFile');
+    if (r) { toast(tplMsg(r), r.verified === false); await rescan(); }
+  }));
+  $('#btnTplCreate').addEventListener('click', () => task('Erstelle Template …', async () => {
+    const r = await api('createTemplate');
+    toast(`Template gespeichert (${Object.keys(r.nodes).filter(Boolean).length} Nodes${r.hasLook ? ', mit LOOK' : ', ohne LOOK-Node – Looks sind dann aus'}).`);
+    await rescan();
+  }));
+  $('#btnTplApply').addEventListener('click', () => task('Wende Template an …', async () => {
+    const ids = app.data.items.filter((x) => x.status === 'notemplate').map((x) => x.id);
+    const r = await api('applyTemplate', ids, false);
+    toast(`Template auf ${r.applied} Clips angewendet.`);
+    await rescan();
+  }));
+
+  // Diagnose
+  $('#btnCheck').addEventListener('click', () => task('Prüfe Projekt …', checkProject));
+  $('#btnFix').addEventListener('click', async () => {
+    if (!confirm('Farbmanagement des Projekts umstellen? Bestehende Grades können sich dadurch verändern.')) return;
+    await task('Setze Projektwerte …', async () => {
+      const r = await api('fixProject');
+      const bad = r.filter((x) => !x.ok);
+      toast(bad.length ? `Nicht übernommen: ${bad.map((x) => `${x.key} (${x.have})`).join(', ')}` : 'Projekt eingestellt.', !!bad.length);
+      await checkProject();
+      await rescan();
+    });
+  });
+  $('#btnDump').addEventListener('click', () => task('Lese Clip …', async () => {
+    $('#dumpOut').textContent = JSON.stringify(await api('dumpCurrentClip'), null, 2);
+  }));
+
+  window.ag.onProgress((p) => {
+    if (!app.busy) return;
+    if (p.phase === 'idle') return;
+    setProgress(p.done, p.total, p.text);
+  });
+}
+
+// ---------------- Start ----------------
+
+(async function start() {
+  bind();
+  try {
+    app.settings = await api('getSettings');
+    fillSettings();
+    await api('connect');
+    $('#conn').className = 'dot on';
+    await task('Lese Timeline …', rescan);
+    checkProject().catch(() => {});
+  } catch (e) {
+    $('#conn').className = 'dot off';
+    $('#ctx').textContent = e.message;
+    toast(e.message, true);
+  }
+})();

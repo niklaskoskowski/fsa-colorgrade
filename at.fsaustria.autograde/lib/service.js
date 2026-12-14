@@ -1,0 +1,914 @@
+/*
+ * AutoGrade – Ablaufsteuerung (Main-Prozess).
+ *
+ * Pipeline "groups" (FSA-Doku): Clips werden nach Kamera in Color Groups einsortiert
+ * (Pre-Clip CAM>DWG, Post-Clip DWG>709). Die Korrektur landet per CDL in den Nodes
+ * EXP / BAL / CONTRAST / SAT des Standard-Node-Baums.
+ * Pipeline "rcm": Resolve Color Management, Eingangsfarbraum pro Clip – gleiche Nodes.
+ */
+'use strict';
+const fs = require('fs');
+const path = require('path');
+const R = require('./resolve');
+const store = require('./store');
+const { detectCamera } = require('./cameras');
+const { computeCorrections, IDENTITY_CDL } = require('./correction');
+const { ANALYSIS_VERSION } = require('./analyze');
+const Looks = require('./looks');
+const CST = require('./cst');
+
+const PROXY_DIR = path.join(store.ROOT, 'proxy');
+const TEMPLATE_DIR = path.join(store.ROOT, 'templates');
+const BUNDLED_TEMPLATES = path.join(__dirname, '..', 'templates');
+const RESTORE_FILE = path.join(store.ROOT, 'restore_post_clip.json');
+const MARKER_TAG = 'autograde';
+const AUTO_KEYS = ['exp', 'bal', 'contrast', 'sat'];
+const COLORS = { ok: 'Green', dynamic: 'Orange', drift: 'Yellow', unknown: 'Purple', notemplate: 'Pink', nogroup: 'Tan', error: 'Chocolate' };
+
+let live = new Map();
+let cancelled = false;
+let progress = () => {};
+const setProgressSink = (fn) => { progress = fn; };
+const cancel = () => { cancelled = true; };
+
+// ---------- Hilfen ----------
+
+async function load() {
+  const c = await R.context();
+  return { c, settings: store.loadSettings(), state: store.loadState(c.projectName, c.timelineName) };
+}
+const save = (c, state) => store.saveState(c.projectName, c.timelineName, state);
+const label = (settings, key) => String(settings.nodes[key] || '').trim().toUpperCase();
+const nodeIdx = (t, settings, key) => t.nodes.map[label(settings, key)];
+const hasAutoNodes = (nm, settings) => AUTO_KEYS.every((k) => nm.map[label(settings, k)]);
+
+/** Node-Baum-Vorlage: selbst erfasste DRX, sonst eine mit dem Plugin ausgelieferte (templates/*.drx). */
+function templateFile(settings) {
+  if (settings.templatePath && fs.existsSync(settings.templatePath)) return settings.templatePath;
+  try {
+    const f = fs.readdirSync(BUNDLED_TEMPLATES).filter((x) => /\.drx$/i.test(x)).sort()[0];
+    return f ? path.join(BUNDLED_TEMPLATES, f) : null;
+  } catch (_) { return null; }
+}
+
+/**
+ * Sicherheitsnetz: AutoGrade arbeitet in einer eigenen lokalen Grade-Version des Clips.
+ * Der Grade, der vorher da war, bleibt als eigene Version erhalten (Rechtsklick auf den Clip → Local Versions).
+ * @returns {Promise<boolean>} true, wenn die Version gewechselt/angelegt wurde (Node-Graph neu lesen!)
+ */
+async function ensureVersion(t, settings) {
+  if (!settings.useVersions || !settings.versionName) return false;
+  const name = settings.versionName;
+  const cur = await R.tryCall(t.item, 'GetCurrentVersion');
+  if (cur && cur.versionName === name && Number(cur.versionType || 0) === 0) return false;
+  const list = R.toArray(await R.tryCall(t.item, 'GetVersionNameList', 0));
+  if (list.includes(name)) {
+    if (!(await R.tryCall(t.item, 'LoadVersionByName', name, 0))) return false;
+  } else {
+    if (!(await R.tryCall(t.item, 'AddVersion', name, 0))) return false;
+    // je nach Resolve-Version wird die neue Version nicht automatisch aktiv
+    const now = await R.tryCall(t.item, 'GetCurrentVersion');
+    if (!now || now.versionName !== name) await R.tryCall(t.item, 'LoadVersionByName', name, 0);
+  }
+  t.nodes = await R.nodeMap(t.item);
+  const tree = hasAutoNodes(t.nodes, settings);
+  if (!tree && !t.info.compact) t.info.hasTemplate = false;
+  if (tree) { t.info.hasTemplate = true; t.info.compact = false; }
+  return true;
+}
+
+/** Unberührter Clip: genau ein Node ohne Werkzeuge und ohne LUT. */
+async function isPristine(nm) {
+  if (nm.count !== 1) return false;
+  const tools = R.toArray(await R.tryCall(nm.graph, 'GetToolsInNode', 1));
+  const lut = await R.tryCall(nm.graph, 'GetLUT', 1);
+  return !tools.length && !lut;
+}
+
+async function isColorManaged(project) {
+  return /managed/i.test(String((await R.tryCall(project, 'GetSetting', 'colorScienceMode')) || ''));
+}
+
+async function groupMap(project) {
+  const map = new Map();
+  for (const g of R.toArray(await R.tryCall(project, 'GetColorGroupsList'))) {
+    const name = await R.tryCall(g, 'GetName');
+    if (name) map.set(String(name).trim().toLowerCase(), g);
+  }
+  return map;
+}
+
+function statusOf(st, info) {
+  if (st.locked) return 'locked';
+  if (!info.profileId) return 'unknown';
+  if (info.groupMissing) return 'nogroup';
+  if (!info.hasTemplate) return 'notemplate';
+  if (!st.m || st.fingerprint !== info.fingerprint) return 'pending';
+  if (!st.m.ok) return 'error';
+  if (st.m.dynamic) return 'dynamic';
+  if (st.m.drifting) return 'drift';
+  return 'ok';
+}
+
+function ensureLut(settings, presetId, intensity) {
+  const file = path.join(settings.lutDir, Looks.lutFileName(presetId, intensity));
+  if (presetId !== 'identity' || !fs.existsSync(file)) {
+    try {
+      store.ensureDir(settings.lutDir);
+      fs.writeFileSync(file, Looks.buildCube(presetId === 'identity' ? null : presetId, intensity));
+    } catch (e) {
+      throw new Error(`LUT-Ordner nicht beschreibbar (${settings.lutDir}). setup.sh ausführen. ${e.message}`);
+    }
+  }
+  return file;
+}
+
+async function setInputColorSpace(project, mpi, det) {
+  if (!det.profile || det.profile.raw || !det.inputColorSpace) return { changed: false };
+  const separate = String((await R.tryCall(project, 'GetSetting', 'separateColorSpaceAndGamma')) || '0') === '1';
+  const wantCS = separate ? det.inputColorSpace.split('/')[0] : det.inputColorSpace;
+  const cur = (await R.tryCall(mpi, 'GetClipProperty', 'Input Color Space')) || '';
+  let changed = false, ok = true;
+  if (cur !== wantCS) {
+    await R.tryCall(mpi, 'SetClipProperty', 'Input Color Space', wantCS);
+    ok = ((await R.tryCall(mpi, 'GetClipProperty', 'Input Color Space')) || '') === wantCS;
+    changed = ok;
+  }
+  if (separate && det.inputGamma) {
+    if (((await R.tryCall(mpi, 'GetClipProperty', 'Input Gamma')) || '') !== det.inputGamma) {
+      await R.tryCall(mpi, 'SetClipProperty', 'Input Gamma', det.inputGamma);
+      ok = ok && ((await R.tryCall(mpi, 'GetClipProperty', 'Input Gamma')) === det.inputGamma);
+      changed = true;
+    }
+  }
+  return { changed, ok, want: wantCS };
+}
+
+/** Post-Clip-Nodes (DWG>709) der Gruppen schalten – für die szenenbezogene Analyse. */
+async function setPostClip(project, entries, enabled) {
+  const groups = await groupMap(project);
+  let ok = true;
+  for (const e of entries) {
+    const g = groups.get(e.group.toLowerCase());
+    const graph = g && (await R.tryCall(g, 'GetPostClipNodeGraph'));
+    if (!graph) { ok = false; continue; }
+    for (const i of e.nodes) if (!(await R.tryCall(graph, 'SetNodeEnabled', i, enabled))) ok = false;
+  }
+  return ok;
+}
+
+/** Falls ein früherer Lauf abgebrochen ist: Post-Clip-Nodes wieder einschalten. */
+async function restorePending(project) {
+  const pending = store.readJson(RESTORE_FILE, null);
+  if (!pending) return false;
+  await setPostClip(project, pending, true);
+  try { fs.unlinkSync(RESTORE_FILE); } catch (_) { /* egal */ }
+  return true;
+}
+
+// ---------- Scan ----------
+
+async function scan() {
+  const { c, settings, state } = await load();
+  const warnings = [];
+  if (await restorePending(c.project)) warnings.push('Ein früherer Lauf wurde unterbrochen – Post-Clip-Nodes der Gruppen wurden wieder eingeschaltet.');
+  const items = await R.collectItems(c.timeline);
+  const managed = await isColorManaged(c.project);
+  const useGroups = settings.pipeline === 'groups';
+  const fps = parseFloat(await R.call(c.timeline, 'GetSetting', 'timelineFrameRate')) || 25;
+  const groups = useGroups ? await groupMap(c.project) : new Map();
+  if (useGroups && managed) warnings.push('Pipeline „Color Groups“, aber das Projekt ist farbgemanagt (RCM) – doppelte Farbraumwandlung! In den Einstellungen Pipeline „RCM“ wählen oder RCM abschalten.');
+  if (!useGroups && !managed) warnings.push('Pipeline „RCM“, aber das Projekt ist nicht farbgemanagt – Eingangsfarbräume werden nicht gesetzt.');
+  let binMap = null;
+  const csDone = new Map();
+  const missing = new Set();
+
+  live = new Map();
+  const out = [];
+  let i = 0;
+  for (const it of items) {
+    progress({ phase: 'scan', done: ++i, total: items.length, text: `Lese Clips ${i}/${items.length}` });
+    const st = state.items[it.id] || (state.items[it.id] = {});
+    const props = (await R.tryCall(it.mpi, 'GetClipProperty')) || {};
+    const meta = (await R.tryCall(it.mpi, 'GetMetadata')) || {};
+    const mpiId = (await R.tryCall(it.mpi, 'GetUniqueId')) || props['File Path'] || it.name;
+    const fileName = props['File Name'] || props['Clip Name'] || it.name;
+    const filePath = props['File Path'] || '';
+    const codec = props['Video Codec'] || props['Codec'] || '';
+    const camera = ['Camera Type', 'Camera Manufacturer', 'Camera #', 'Camera ID', 'Camera Format', 'Camera Serial #']
+      .map((k) => meta[k]).filter(Boolean).join(' ');
+
+    let det;
+    if (st.manualCamera) {
+      const p = settings.profiles.find((x) => x.id === st.manualCamera);
+      det = p ? { profile: p, group: p.group, inputColorSpace: p.inputColorSpace, inputGamma: p.inputGamma, source: 'manuell' } : { profile: null };
+    } else {
+      det = detectCamera({ fileName, filePath, codec, camera, bin: '' }, settings.profiles);
+      if (!det.profile) {
+        if (!binMap) binMap = await R.buildBinMap(c.project);
+        det = detectCamera({ fileName, filePath, codec, camera, bin: binMap.get(mpiId) || '' }, settings.profiles);
+      }
+    }
+
+    // Farbraum-Zuordnung: Color Group oder Eingangsfarbraum
+    let groupName = null, groupMissing = false;
+    if (useGroups && det.profile) {
+      const cur = await R.tryCall(it.item, 'GetColorGroup');
+      const curName = cur ? String((await R.tryCall(cur, 'GetName')) || '') : '';
+      groupName = curName || null;
+      const want = det.group;
+      if (want && curName.toLowerCase() !== want.toLowerCase() && settings.assignGroups && !st.locked && (!curName || st.groupSetBy === 'autograde' || st.manualCamera)) {
+        const g = groups.get(want.toLowerCase());
+        if (g && (await R.tryCall(it.item, 'AssignToColorGroup', g))) {
+          groupName = want; st.groupSetBy = 'autograde';
+          if (st.m) st.fingerprint = null;
+        } else if (!g) missing.add(want);
+      }
+      groupMissing = !groupName;
+      if (groupMissing && want) missing.add(want);
+    } else if (!useGroups && managed && settings.applyInputColorSpace && det.profile && !csDone.has(mpiId)) {
+      const r = await setInputColorSpace(c.project, it.mpi, det);
+      csDone.set(mpiId, r);
+      if (r.ok === false) warnings.push(`${fileName}: Eingangsfarbraum „${r.want}“ wurde nicht übernommen (Profil prüfen).`);
+      if (r.changed && st.m) st.fingerprint = null;
+    }
+
+    const nm = await R.nodeMap(it.item);
+    const srcStart = (await R.tryCall(it.item, 'GetSourceStartFrame')) ?? (await R.tryCall(it.item, 'GetLeftOffset')) ?? 0;
+    const hasTree = hasAutoNodes(nm, settings);
+    if (hasTree) st.compactOwned = false;
+    const compact = !hasTree && settings.compactFallback && !templateFile(settings) && (st.compactOwned || (await isPristine(nm)));
+    const info = {
+      profileId: det.profile ? det.profile.id : null,
+      group: groupName, groupMissing, compact,
+      hasTemplate: hasTree || compact,
+      fingerprint: `${filePath || fileName}|${srcStart}|${it.end - it.start}|${det.profile ? det.profile.id : '-'}|${groupName || '-'}|v${ANALYSIS_VERSION}`,
+    };
+    Object.assign(st, {
+      name: it.name, track: it.track, start: it.start, end: it.end, fileName, group: groupName,
+      camera: info.profileId, cameraLabel: det.profile ? det.profile.label : 'Unbekannt',
+      cameraSource: det.profile ? det.source : null,
+    });
+    st.compact = compact;
+    const status = statusOf(st, info);
+    live.set(it.id, { ...it, nodes: nm, info, status });
+    out.push(publicItem(it.id, st, status, it));
+  }
+  if (missing.size) warnings.push(`Color Groups fehlen im Projekt: ${[...missing].join(', ')} – „Auto-Setup“ legt sie an und befüllt Pre-/Post-Clip.`);
+  for (const id of Object.keys(state.items)) if (!live.has(id)) delete state.items[id];
+  save(c, state);
+  progress({ phase: 'idle' });
+  return {
+    project: c.projectName, timeline: c.timelineName, fps, managed, pipeline: settings.pipeline, warnings,
+    missingGroups: [...missing],
+    templatePath: templateFile(settings),
+    unsupportedGroups: [...missing].filter((g) => !CST.supports(g)),
+    items: out,
+  };
+}
+
+function publicItem(id, st, status, it) {
+  return {
+    id, status,
+    name: st.name, fileName: st.fileName, track: st.track, start: st.start, end: st.end,
+    visible: it ? it.visible : null, group: st.group || null, compact: !!st.compact,
+    camera: st.camera, cameraLabel: st.cameraLabel, cameraSource: st.cameraSource, manualCamera: st.manualCamera || null,
+    locked: !!st.locked, thumb: st.thumb || null,
+    m: st.m ? {
+      ok: st.m.ok, reason: st.m.reason, lum: st.m.lum, expRange: st.m.expRange, wbDrift: st.m.wbDrift,
+      skin: st.m.skin ? { angle: st.m.skin.angle } : null, dynamic: st.m.dynamic, drifting: st.m.drifting,
+    } : null,
+    corr: st.corr || null,
+  };
+}
+
+// ---------- Analyse vorbereiten ----------
+
+async function prepareAnalysis(ids) {
+  cancelled = false;
+  const { c, settings, state } = await load();
+  const targets = ids.map((id) => live.get(id)).filter(Boolean)
+    .filter((x) => x.info.profileId && !x.info.groupMissing && !state.items[x.id]?.locked);
+  if (!targets.length) return { clips: [] };
+
+  const back = await R.switchPage('color');
+  const skipped = [];
+  let post = [];
+  try {
+    for (const t of targets) {
+      await ensureVersion(t, settings);
+      if (t.info.hasTemplate) continue;
+      const tpl = templateFile(settings);
+      if (!tpl) { skipped.push(t.id); continue; }
+      await R.applyDRX(t.item, c.timeline, tpl);
+      t.nodes = await R.nodeMap(t.item);
+      t.info.hasTemplate = hasAutoNodes(t.nodes, settings);
+      if (!t.info.hasTemplate) skipped.push(t.id);
+    }
+    const ready = targets.filter((t) => !skipped.includes(t.id) && t.visible && t.visible.length);
+    if (!ready.length) return { clips: [], skipped };
+
+    // AUTO-Nodes neutralisieren, LOOK auf Identität
+    const idLut = ensureLut(settings, 'identity', 0);
+    await R.tryCall(c.project, 'RefreshLUTList');
+    let k = 0;
+    for (const t of ready) {
+      progress({ phase: 'prep', done: ++k, total: ready.length, text: `Bereite Clips vor ${k}/${ready.length}` });
+      if (t.info.compact) { await R.setCDL(t.item, 1, IDENTITY_CDL); state.items[t.id].compactOwned = true; continue; }
+      for (const key of AUTO_KEYS) {
+        await R.setCDL(t.item, nodeIdx(t, settings, key), IDENTITY_CDL);
+        await R.tryCall(t.nodes.graph, 'SetNodeEnabled', nodeIdx(t, settings, key), true);
+      }
+      const li = nodeIdx(t, settings, 'look');
+      if (li) await R.tryCall(t.nodes.graph, 'SetLUT', li, idLut);
+    }
+
+    // Szenenbezogene Messung: Post-Clip (DWG>709) der beteiligten Gruppen für das Proxy abschalten.
+    // Das Proxy enthält dann DaVinci Wide Gamut / Intermediate – exakt, ohne Annahmen über Tonemapping.
+    let mode = 'display';
+    if (settings.pipeline === 'groups' && settings.sceneReferredAnalysis) {
+      const groups = await groupMap(c.project);
+      const names = [...new Set(ready.map((t) => t.info.group))];
+      let ok = true;
+      for (const name of names) {
+        const g = groups.get(String(name).toLowerCase());
+        const graph = g && (await R.tryCall(g, 'GetPostClipNodeGraph'));
+        if (!graph) { ok = false; break; }
+        const n = (await R.tryCall(graph, 'GetNumNodes')) || 0;
+        const nodes = [];
+        for (let i = 1; i <= n; i++) if ((await R.tryCall(graph, 'GetNodeEnabled', i)) !== false) nodes.push(i);
+        post.push({ group: name, nodes });
+      }
+      if (ok) {
+        store.writeJson(RESTORE_FILE, post);
+        ok = await setPostClip(c.project, post, false);
+        if (ok) mode = 'scene'; else { await setPostClip(c.project, post, true); post = []; try { fs.unlinkSync(RESTORE_FILE); } catch (_) { /* egal */ } }
+      } else post = [];
+    }
+
+    await back();
+    const backDeliver = await R.switchPage('deliver');
+    let file;
+    const markIn = Math.min(...ready.flatMap((t) => t.visible.map((v) => v[0])));
+    const markOut = Math.max(...ready.flatMap((t) => t.visible.map((v) => v[1]))) - 1;
+    try {
+      const tw = parseInt(await R.call(c.timeline, 'GetSetting', 'timelineResolutionWidth'), 10) || 1920;
+      const th = parseInt(await R.call(c.timeline, 'GetSetting', 'timelineResolutionHeight'), 10) || 1080;
+      const width = settings.proxyWidth;
+      const height = Math.max(2, Math.round((width * th) / tw / 2) * 2);
+      for (const f of fs.existsSync(PROXY_DIR) ? fs.readdirSync(PROXY_DIR) : []) {
+        try { fs.unlinkSync(path.join(PROXY_DIR, f)); } catch (_) { /* egal */ }
+      }
+      file = await R.renderProxy(c.project, c.timeline, {
+        markIn, markOut, width, height, dir: PROXY_DIR, name: `autograde_${Date.now()}`,
+        isCancelled: () => cancelled,
+        onProgress: (p) => progress({ phase: 'render', done: p, total: 100, text: `Rendere Analyse-Proxy ${p}%` }),
+      });
+    } finally {
+      await backDeliver();
+    }
+    const fps = parseFloat(await R.call(c.timeline, 'GetSetting', 'timelineFrameRate')) || 25;
+    progress({ phase: 'idle' });
+    save(c, state);
+    return {
+      proxyUrl: `ag://app/__proxy/${encodeURIComponent(path.basename(file))}`,
+      fps, markIn, skipped, mode,
+      settings: {
+        sampleFps: settings.sampleFps, maxSamplesPerClip: settings.maxSamplesPerClip,
+        dynamicStops: settings.dynamicStops, wbDriftThreshold: settings.wbDriftThreshold,
+      },
+      clips: ready.map((t) => ({ id: t.id, name: t.name, intervals: t.visible })),
+    };
+  } finally {
+    if (post.length) {
+      await setPostClip(c.project, post, true);
+      try { fs.unlinkSync(RESTORE_FILE); } catch (_) { /* egal */ }
+    }
+    await back();
+  }
+}
+
+async function saveMeasurements(batch) {
+  const { c, state } = await load();
+  for (const b of batch) {
+    const t = live.get(b.id);
+    const st = state.items[b.id] || (state.items[b.id] = {});
+    st.m = b.m;
+    if (b.thumb) st.thumb = b.thumb;
+    st.fingerprint = t ? t.info.fingerprint : null;
+    st.analyzedAt = new Date().toISOString();
+  }
+  save(c, state);
+  return true;
+}
+
+// ---------- Korrekturen anwenden ----------
+
+async function applyCorrections(opts = {}) {
+  if (!live.size) await scan();
+  const { c, settings, state } = await load();
+  const clips = [];
+  for (const [id, t] of live) {
+    const st = state.items[id];
+    if (!st || !st.m || !st.m.ok || st.fingerprint !== t.info.fingerprint || !t.info.profileId) continue;
+    clips.push({ id, camera: t.info.profileId, m: st.m, locked: !!st.locked });
+  }
+  const corr = computeCorrections(clips, settings);
+
+  const back = await R.switchPage('color');
+  const tStart = (await R.tryCall(c.timeline, 'GetStartFrame')) || 0;
+  try {
+    if (settings.setMarkers) {
+      const markers = (await R.tryCall(c.timeline, 'GetMarkers')) || {};
+      for (const [frame, mk] of Object.entries(markers)) {
+        if (mk && mk.customData === MARKER_TAG) await R.tryCall(c.timeline, 'DeleteMarkerAtFrame', Number(frame));
+      }
+    }
+    let k = 0;
+    const todo = clips.filter((x) => !x.locked && (!opts.ids || opts.ids.includes(x.id)));
+    for (const cl of todo) {
+      progress({ phase: 'apply', done: ++k, total: todo.length, text: `Wende Korrekturen an ${k}/${todo.length}` });
+      const t = live.get(cl.id), r = corr.get(cl.id);
+      if (r) await ensureVersion(t, settings);
+      if (!t.info.hasTemplate || !r) continue;
+      let ok = true;
+      if (t.info.compact) ok = !!(await R.setCDL(t.item, 1, r.cdl.compact));
+      else for (const key of AUTO_KEYS) ok = !!(await R.setCDL(t.item, nodeIdx(t, settings, key), r.cdl[key])) && ok;
+      const st = state.items[cl.id];
+      st.corr = {
+        exposureStops: r.exposureStops, shadowStops: r.shadowStops, highlightStops: r.highlightStops,
+        contrast: r.contrast, pivot: r.pivot, power: r.power, wbGains: r.wbGains, saturation: r.saturation,
+        notes: ok ? r.notes : [...r.notes, 'CDL konnte nicht gesetzt werden'], ok,
+      };
+      const status = statusOf(st, t.info);
+      t.status = status;
+      if (settings.setClipColors && COLORS[status]) await R.tryCall(t.item, 'SetClipColor', COLORS[status]);
+      if (settings.setMarkers && (st.m.dynamic || st.m.drifting) && st.m.jumpFrame != null) {
+        const dyn = st.m.dynamic;
+        await R.tryCall(c.timeline, 'AddMarker', st.m.jumpFrame - tStart, dyn ? 'Orange' : 'Yellow',
+          dyn ? 'AutoGrade: Lichtsprung' : 'AutoGrade: WB-Drift',
+          dyn ? `Belichtung schwankt um ${st.m.expRange.toFixed(1)} Blenden – EXP hier ggf. keyframen.`
+            : 'Weißabgleich wandert (Auto-WB?) – BAL ggf. keyframen.', 1, MARKER_TAG);
+      }
+    }
+    if (settings.setClipColors) {
+      for (const [id, t] of live) {
+        const st = state.items[id] || {};
+        if (st.locked) continue;
+        const s = statusOf(st, t.info);
+        if (['unknown', 'notemplate', 'nogroup', 'error'].includes(s)) await R.tryCall(t.item, 'SetClipColor', COLORS[s]);
+      }
+    }
+  } finally {
+    await back();
+  }
+  save(c, state);
+  progress({ phase: 'idle' });
+  return scan();
+}
+
+/** A/B: die vier AUTO-Nodes aller (nicht gesperrten) Clips ein-/ausschalten. */
+async function setAutoEnabled(enabled) {
+  if (!live.size) await scan();
+  const { settings, state } = await load();
+  const back = await R.switchPage('color');
+  let n = 0;
+  try {
+    for (const [id, t] of live) {
+      if (state.items[id]?.locked || !t.info.hasTemplate) continue;
+      if (t.info.compact) await R.tryCall(t.nodes.graph, 'SetNodeEnabled', 1, !!enabled);
+      else for (const key of AUTO_KEYS) await R.tryCall(t.nodes.graph, 'SetNodeEnabled', nodeIdx(t, settings, key), !!enabled);
+      n++;
+    }
+  } finally {
+    await back();
+  }
+  return { clips: n, enabled: !!enabled };
+}
+
+// ---------- Look ----------
+
+async function applyLook(presetId, intensity) {
+  if (!live.size) await scan();
+  const { c, settings, state } = await load();
+  const file = presetId === 'none' ? ensureLut(settings, 'identity', 0) : ensureLut(settings, presetId, intensity);
+  await R.tryCall(c.project, 'RefreshLUTList');
+  const back = await R.switchPage('color');
+  let n = 0, missing = 0, failed = 0, k = 0;
+  try {
+    for (const [id, t] of live) {
+      progress({ phase: 'look', done: ++k, total: live.size, text: `Look ${k}/${live.size}` });
+      if (state.items[id]?.locked) continue;
+      const nm = await R.nodeMap(t.item);
+      const li = nm.map[label(settings, 'look')];
+      if (!li) { missing++; continue; }
+      if (await R.tryCall(nm.graph, 'SetLUT', li, file)) n++; else failed++;
+    }
+  } finally {
+    await back();
+  }
+  store.saveSettings({ look: { preset: presetId, intensity } });
+  progress({ phase: 'idle' });
+  return { applied: n, missing, failed, file };
+}
+
+// ---------- Template & Gruppen ----------
+
+/**
+ * Exportiert ein Gallery-Still und liefert die zugehörige Grade-Datei (.drx).
+ * Resolve schreibt die .drx als Begleitdatei zum exportierten Bild (dpx/tif/…).
+ */
+async function exportStillDrx(album, still, dir, prefix) {
+  store.ensureDir(dir);
+  for (const format of ['drx', 'dpx', 'tif', 'png']) {
+    const before = new Set(fs.readdirSync(dir));
+    await R.tryCall(album, 'ExportStills', [still], dir, prefix, format);
+    const fresh = fs.readdirSync(dir).filter((f) => !before.has(f));
+    const drx = fresh.find((f) => /\.drx$/i.test(f));
+    for (const f of fresh) if (f !== drx) { try { fs.unlinkSync(path.join(dir, f)); } catch (_) { /* egal */ } }
+    if (drx) return path.join(dir, drx);
+  }
+  return null;
+}
+
+/** Prüft (soweit lesbar), ob eine DRX die vier Node-Labels enthält. true / false / null = nicht erkennbar. */
+function drxHasLabels(file, settings) {
+  try {
+    const buf = fs.readFileSync(file);
+    const texts = [buf.toString('latin1'), buf.toString('utf16le')];
+    const labels = AUTO_KEYS.map((k) => label(settings, k));
+    const hit = (t, l) => new RegExp(`(^|[^A-Za-z0-9])${l.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}([^A-Za-z0-9]|$)`, 'i').test(t);
+    if (texts.some((t) => labels.every((l) => hit(t, l)))) return true;
+    return texts.some((t) => /label/i.test(t)) ? false : null;
+  } catch (_) { return null; }
+}
+
+let galleryRefs = new Map();
+/** Alle Stills der Gallery (PowerGrade-Alben zuerst) – dort liegt üblicherweise der Node-Baum. */
+async function listGalleryStills() {
+  const { c } = await load();
+  const gallery = await R.call(c.project, 'GetGallery');
+  galleryRefs = new Map();
+  const out = [];
+  const sets = [['PowerGrade', await R.tryCall(gallery, 'GetGalleryPowerGradeAlbums')], ['Stills', await R.tryCall(gallery, 'GetGalleryStillAlbums')]];
+  for (const [kind, albums] of sets) {
+    let a = 0;
+    for (const album of R.toArray(albums)) {
+      const albumName = (await R.tryCall(gallery, 'GetAlbumName', album)) || `${kind} ${++a}`;
+      let i = 0;
+      for (const still of R.toArray(await R.tryCall(album, 'GetStills'))) {
+        const id = `${kind}/${albumName}/${++i}`;
+        galleryRefs.set(id, { album, still });
+        out.push({ id, kind, album: albumName, index: i, label: (await R.tryCall(album, 'GetLabel', still)) || '' });
+      }
+    }
+  }
+  return out;
+}
+
+function adoptTemplate(drx, settings, source) {
+  store.ensureDir(TEMPLATE_DIR);
+  const dest = path.join(TEMPLATE_DIR, 'AutoGrade_NodeTree.drx');
+  if (path.resolve(drx) !== dest) fs.copyFileSync(drx, dest);
+  for (const f of fs.readdirSync(TEMPLATE_DIR)) if (f !== 'AutoGrade_NodeTree.drx') { try { fs.unlinkSync(path.join(TEMPLATE_DIR, f)); } catch (_) { /* egal */ } }
+  store.saveSettings({ templatePath: dest });
+  return { templatePath: dest, source, verified: drxHasLabels(dest, settings) };
+}
+
+/** Node-Baum aus einem Gallery-Still übernehmen. */
+async function useGalleryStill(id) {
+  const { settings } = await load();
+  if (!galleryRefs.has(id)) await listGalleryStills();
+  const ref = galleryRefs.get(id);
+  if (!ref) throw new Error('Still nicht gefunden – Liste neu laden.');
+  const tmp = path.join(store.ROOT, 'tmp_stills');
+  const drx = await exportStillDrx(ref.album, ref.still, tmp, `ag_${Date.now()}`);
+  if (!drx) throw new Error('Das Still ließ sich nicht exportieren.');
+  const r = adoptTemplate(drx, settings, `Gallery: ${id}`);
+  try { fs.rmSync(tmp, { recursive: true, force: true }); } catch (_) { /* egal */ }
+  await scan();
+  return r;
+}
+
+/** Node-Baum aus einer Datei: .drx direkt oder die .drx neben einem exportierten .dpx. */
+async function useTemplateFile(file) {
+  const { settings } = await load();
+  let drx = file;
+  if (!/\.drx$/i.test(file)) {
+    const dir = path.dirname(file), base = path.basename(file, path.extname(file)).toLowerCase();
+    const sib = fs.readdirSync(dir).find((f) => /\.drx$/i.test(f) && path.basename(f, path.extname(f)).toLowerCase() === base);
+    if (!sib) throw new Error(`Neben „${path.basename(file)}“ liegt keine gleichnamige .drx. Still in Resolve mit Rechtsklick → Export sichern (schreibt .dpx + .drx).`);
+    drx = path.join(dir, sib);
+  }
+  if (!fs.existsSync(drx)) throw new Error('Datei nicht gefunden.');
+  const r = adoptTemplate(drx, settings, path.basename(drx));
+  await scan();
+  return r;
+}
+
+/** Sucht den Node-Baum selbst in der Gallery: erst nach Label, dann per Export + Prüfung der Node-Labels. */
+async function findTemplateInGallery() {
+  const { settings } = await load();
+  const stills = await listGalleryStills();
+  if (!stills.length) return { found: false, checked: 0 };
+  const named = stills.filter((x) => /node|tree|baum|template|vorlage|fsa|standard/i.test(`${x.label} ${x.album}`));
+  const order = [...named, ...stills.filter((x) => !named.includes(x))].slice(0, 60);
+  const tmp = path.join(store.ROOT, 'tmp_stills');
+  let checked = 0, unknown = null;
+  try {
+    for (const st of order) {
+      progress({ phase: 'gallery', done: ++checked, total: order.length, text: `Prüfe Gallery-Stills ${checked}/${order.length}` });
+      const ref = galleryRefs.get(st.id);
+      const drx = await exportStillDrx(ref.album, ref.still, tmp, `ag_${checked}`);
+      if (!drx) continue;
+      const ok = drxHasLabels(drx, settings);
+      if (ok === true) { const r = adoptTemplate(drx, settings, `Gallery: ${st.id}${st.label ? ` „${st.label}“` : ''}`); await scan(); return { found: true, checked, ...r }; }
+      if (ok === null && !unknown && named.includes(st)) unknown = { st, drx: fs.readFileSync(drx) };
+    }
+    // Labels in der Datei nicht lesbar: ein eindeutig benanntes Still trotzdem übernehmen
+    if (unknown && named.length === 1) {
+      const f = path.join(tmp, 'named.drx'); fs.writeFileSync(f, unknown.drx);
+      const r = adoptTemplate(f, settings, `Gallery: ${unknown.st.id} „${unknown.st.label}“`); await scan();
+      return { found: true, checked, ...r };
+    }
+    return { found: false, checked };
+  } finally {
+    try { fs.rmSync(tmp, { recursive: true, force: true }); } catch (_) { /* egal */ }
+    progress({ phase: 'idle' });
+  }
+}
+
+
+async function createTemplate() {
+  const { c, settings } = await load();
+  const back = await R.switchPage('color');
+  try {
+    const item = await R.call(c.timeline, 'GetCurrentVideoItem');
+    if (!item) throw new Error('Kein Clip unter dem Playhead.');
+    const nm = await R.nodeMap(item);
+    const miss = AUTO_KEYS.map((k) => label(settings, k)).filter((l) => !nm.map[l]);
+    if (miss.length) throw new Error(`Am aktuellen Clip fehlen Nodes mit Label: ${miss.join(', ')}`);
+    const gallery = await R.call(c.project, 'GetGallery');
+    const album = await R.call(gallery, 'GetCurrentStillAlbum');
+    const still = await R.call(c.timeline, 'GrabStill');
+    if (!still) throw new Error('Still konnte nicht erstellt werden.');
+    const tmp = path.join(store.ROOT, 'tmp_stills');
+    const exported = await exportStillDrx(album, still, tmp, `ag_${Date.now()}`);
+    await R.tryCall(album, 'DeleteStills', [still]);
+    if (!exported) throw new Error('Still-Export fehlgeschlagen (keine .drx geschrieben).');
+    const drx = adoptTemplate(exported, settings, 'Clip unter Playhead').templatePath;
+    try { fs.rmSync(tmp, { recursive: true, force: true }); } catch (_) { /* egal */ }
+    const tools = {};
+    for (const k of AUTO_KEYS) tools[label(settings, k)] = await R.tryCall(nm.graph, 'GetToolsInNode', nm.map[label(settings, k)]);
+    return { templatePath: drx, nodes: nm.map, hasLook: !!nm.map[label(settings, 'look')], tools };
+  } finally {
+    await back();
+  }
+}
+
+async function applyTemplate(ids, force) {
+  const { c, settings, state } = await load();
+  const tpl = templateFile(settings);
+  if (!tpl) throw new Error('Kein Template gespeichert.');
+  const back = await R.switchPage('color');
+  let n = 0;
+  try {
+    for (const id of ids) {
+      const t = live.get(id);
+      if (!t || state.items[id]?.locked) continue;
+      if (t.info.hasTemplate && !force) continue;
+      if (await R.applyDRX(t.item, c.timeline, tpl)) n++;
+    }
+  } finally {
+    await back();
+  }
+  await scan();
+  return { applied: n };
+}
+
+/**
+ * Setzt eine Transformation auf Node 1 eines Gruppen-Graphen: zuerst als DCTL (exakt), sonst als 3D-LUT.
+ * Fasst Nodes nicht an, die schon etwas Fremdes enthalten (z. B. einen echten CST-Effekt).
+ */
+async function fillGroupGraph(graph, dir, dctlName, dctlText, cubeName, cubeText) {
+  if (!graph) return 'kein Graph';
+  const n = (await R.tryCall(graph, 'GetNumNodes')) || 0;
+  if (n < 1) return 'kein Node vorhanden';
+  const curLut = String((await R.tryCall(graph, 'GetLUT', 1)) || '');
+  const tools = R.toArray(await R.tryCall(graph, 'GetToolsInNode', 1)).filter((t) => !/lut/i.test(String(t)));
+  if (/AutoGrade_/.test(curLut)) return /\.dctl$/i.test(curLut) ? 'DCTL' : '3D-LUT';
+  if (n > 1 || curLut || tools.length) return 'vorhanden (nicht verändert)';
+  const tryFile = async (name, text) => {
+    const file = path.join(dir, name);
+    if (!fs.existsSync(file)) fs.writeFileSync(file, text());
+    return file;
+  };
+  const check = async () => /AutoGrade_/.test(String((await R.tryCall(graph, 'GetLUT', 1)) || ''));
+  const dctl = await tryFile(dctlName, dctlText);
+  if ((await R.tryCall(graph, 'SetLUT', 1, dctl)) && (await check())) return 'DCTL';
+  const cube = await tryFile(cubeName, cubeText);
+  if ((await R.tryCall(graph, 'SetLUT', 1, cube)) && (await check())) return '3D-LUT';
+  return 'fehlgeschlagen';
+}
+
+/**
+ * Auto-Setup: Projekt einstellen, Color Groups anlegen und deren Pre-/Post-Clip befüllen.
+ * Ersetzt die Schritte 1–3 der FSA-Doku.
+ */
+async function autoSetup() {
+  const first = await scan();
+  const { c, settings } = await load();
+  const project = await fixProject();
+  const wanted = new Set(first.missingGroups);
+  for (const [, t] of live) if (t.info.group) wanted.add(t.info.group);
+  const dir = path.join(settings.lutDir, 'CST');
+  try { store.ensureDir(dir); } catch (e) {
+    throw new Error(`LUT-Ordner nicht beschreibbar (${dir}). setup.sh ausführen. ${e.message}`);
+  }
+  // Dateien zuerst schreiben, dann Resolve die LUT-Liste neu einlesen lassen (DCTLs werden dabei kompiliert)
+  for (const name of wanted) {
+    if (!CST.supports(name)) continue;
+    const f = path.join(dir, CST.files.cam(name, 'dctl'));
+    if (!fs.existsSync(f)) fs.writeFileSync(f, CST.build.camDctl(name));
+  }
+  const outF = path.join(dir, CST.files.out('dctl'));
+  if (!fs.existsSync(outF)) fs.writeFileSync(outF, CST.build.outDctl());
+  await R.tryCall(c.project, 'RefreshLUTList');
+
+  const back = await R.switchPage('color');
+  const report = [];
+  try {
+    let have = await groupMap(c.project);
+    for (const name of wanted) {
+      let g = have.get(name.toLowerCase()), created = false;
+      if (!g) {
+        g = await R.tryCall(c.project, 'AddColorGroup', name);
+        created = !!g;
+        if (!g) { report.push({ name, created: false, pre: 'Gruppe konnte nicht angelegt werden', post: '–' }); continue; }
+      }
+      const pre = CST.supports(name)
+        ? await fillGroupGraph(await R.tryCall(g, 'GetPreClipNodeGraph'), dir, CST.files.cam(name, 'dctl'), () => CST.build.camDctl(name),
+          CST.files.cam(name, 'cube'), () => CST.build.camCube(name))
+        : 'keine Formel hinterlegt – CST von Hand';
+      const post = await fillGroupGraph(await R.tryCall(g, 'GetPostClipNodeGraph'), dir, CST.files.out('dctl'), () => CST.build.outDctl(),
+        CST.files.out('cube'), () => CST.build.outCube());
+      report.push({ name, created, pre, post });
+    }
+  } finally {
+    await back();
+  }
+  let template = { found: !!templateFile(store.loadSettings()), checked: 0 };
+  if (!template.found) template = await findTemplateInGallery();
+  const data = await scan();
+  return { project, groups: report, template, data };
+}
+
+// ---------- Einzelaktionen ----------
+
+async function resetClip(id) {
+  const { c, settings, state } = await load();
+  const t = live.get(id);
+  if (!t) throw new Error('Clip nicht gefunden – neu einlesen.');
+  const back = await R.switchPage('color');
+  try {
+    if (t.info.compact) await R.setCDL(t.item, 1, IDENTITY_CDL);
+    else for (const key of AUTO_KEYS) {
+      const i = nodeIdx(t, settings, key);
+      if (i) await R.setCDL(t.item, i, IDENTITY_CDL);
+    }
+    await R.tryCall(t.item, 'ClearClipColor');
+  } finally {
+    await back();
+  }
+  const st = state.items[id] || {};
+  delete st.m; delete st.corr; delete st.fingerprint;
+  save(c, state);
+  return scan();
+}
+
+/** Zurück zum Grade von vor AutoGrade: lädt die erste lokale Version, die nicht die AutoGrade-Version ist. */
+async function restoreOriginal(ids) {
+  if (!live.size) await scan();
+  const { settings, state } = await load();
+  const back = await R.switchPage('color');
+  let n = 0;
+  try {
+    for (const [id, t] of live) {
+      if (ids && !ids.includes(id)) continue;
+      if (state.items[id]?.locked) continue;
+      const list = R.toArray(await R.tryCall(t.item, 'GetVersionNameList', 0));
+      const orig = list.find((v) => v !== settings.versionName);
+      const cur = await R.tryCall(t.item, 'GetCurrentVersion');
+      if (orig && cur && cur.versionName === settings.versionName && (await R.tryCall(t.item, 'LoadVersionByName', orig, 0))) n++;
+    }
+  } finally {
+    await back();
+  }
+  const data = await scan();
+  return { restored: n, data };
+}
+
+async function setLocked(id, locked) {
+  const { c, state } = await load();
+  (state.items[id] || (state.items[id] = {})).locked = !!locked;
+  save(c, state);
+  return scan();
+}
+
+async function setCamera(id, profileId) {
+  const { c, state } = await load();
+  const st = state.items[id] || (state.items[id] = {});
+  if (profileId) st.manualCamera = profileId; else delete st.manualCamera;
+  st.fingerprint = null;
+  save(c, state);
+  return scan();
+}
+
+async function forgetAnalysis(ids) {
+  const { c, state } = await load();
+  for (const id of ids) if (state.items[id]) state.items[id].fingerprint = null;
+  save(c, state);
+  return scan();
+}
+
+// ---------- Diagnose ----------
+
+const PROJECT_KEYS = [
+  'colorScienceMode', 'rcmPresetMode', 'separateColorSpaceAndGamma', 'colorSpaceInput', 'colorSpaceTimeline',
+  'colorSpaceOutput', 'inputDRT', 'outputDRT', 'timelineResolutionWidth', 'timelineResolutionHeight', 'timelineFrameRate',
+];
+const RECOMMENDED = {
+  rcm: [
+    ['colorScienceMode', 'davinciYRGBColorManagedv2'], ['rcmPresetMode', 'Custom'], ['separateColorSpaceAndGamma', '0'],
+    ['colorSpaceTimeline', 'DaVinci WG/Intermediate'], ['colorSpaceOutput', 'Rec.709 Gamma 2.4'],
+    ['inputDRT', 'DaVinci'], ['outputDRT', 'DaVinci'],
+  ],
+  // Ohne RCM bestimmt der Timeline-Farbraum, wie "Gamma: Linear" (BAL) und "HSV" (SAT) im Node rechnen.
+  groups: [['colorScienceMode', 'davinciYRGB'], ['colorSpaceTimeline', 'DaVinci WG/Intermediate']],
+};
+
+async function checkProject() {
+  const { c, settings } = await load();
+  const values = {};
+  for (const k of PROJECT_KEYS) values[k] = await R.tryCall(c.project, 'GetSetting', k);
+  const checks = RECOMMENDED[settings.pipeline === 'groups' ? 'groups' : 'rcm']
+    .map(([k, v]) => ({ key: k, want: v, have: values[k], ok: String(values[k]) === v }));
+  const groups = [];
+  for (const [, g] of await groupMap(c.project)) {
+    const pre = await R.tryCall(g, 'GetPreClipNodeGraph'), post = await R.tryCall(g, 'GetPostClipNodeGraph');
+    groups.push({
+      name: await R.tryCall(g, 'GetName'),
+      pre: pre ? (await R.tryCall(pre, 'GetNumNodes')) || 0 : 0,
+      post: post ? (await R.tryCall(post, 'GetNumNodes')) || 0 : 0,
+      clips: R.toArray(await R.tryCall(g, 'GetClipsInTimeline')).length,
+    });
+  }
+  return { pipeline: settings.pipeline, values, checks, groups };
+}
+
+async function fixProject() {
+  const { c, settings } = await load();
+  const results = [];
+  for (const [k, v] of RECOMMENDED[settings.pipeline === 'groups' ? 'groups' : 'rcm']) {
+    const before = await R.tryCall(c.project, 'GetSetting', k);
+    if (String(before) === v) { results.push({ key: k, ok: true, have: before }); continue; }
+    await R.tryCall(c.project, 'SetSetting', k, v);
+    const after = await R.tryCall(c.project, 'GetSetting', k);
+    results.push({ key: k, ok: String(after) === v, have: after, want: v });
+  }
+  return results;
+}
+
+async function dumpCurrentClip() {
+  const { c } = await load();
+  const item = await R.call(c.timeline, 'GetCurrentVideoItem');
+  if (!item) throw new Error('Kein Clip unter dem Playhead.');
+  const mpi = await R.tryCall(item, 'GetMediaPoolItem');
+  const nm = await R.nodeMap(item);
+  const nodes = [];
+  for (let i = 1; i <= nm.count; i++) {
+    nodes.push({
+      index: i, label: await R.tryCall(nm.graph, 'GetNodeLabel', i),
+      tools: await R.tryCall(nm.graph, 'GetToolsInNode', i), lut: await R.tryCall(nm.graph, 'GetLUT', i),
+    });
+  }
+  const g = await R.tryCall(item, 'GetColorGroup');
+  return {
+    name: await R.tryCall(item, 'GetName'),
+    uniqueId: await R.tryCall(item, 'GetUniqueId'),
+    colorGroup: g ? await R.tryCall(g, 'GetName') : null,
+    nodes,
+    clipProperty: mpi ? await R.tryCall(mpi, 'GetClipProperty') : null,
+    metadata: mpi ? await R.tryCall(mpi, 'GetMetadata') : null,
+  };
+}
+
+const getSettings = () => store.loadSettings();
+const saveSettings = (patch) => store.saveSettings(patch);
+
+module.exports = {
+  PROXY_DIR, setProgressSink, cancel,
+  scan, prepareAnalysis, saveMeasurements, applyCorrections, applyLook, setAutoEnabled,
+  createTemplate, applyTemplate, autoSetup, restoreOriginal, listGalleryStills, useGalleryStill, useTemplateFile, findTemplateInGallery, resetClip, setLocked, setCamera, forgetAnalysis,
+  checkProject, fixProject, dumpCurrentClip, getSettings, saveSettings,
+};

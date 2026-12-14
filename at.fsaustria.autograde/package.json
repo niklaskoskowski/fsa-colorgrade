@@ -1,0 +1,10 @@
+{
+  "name": "at.fsaustria.autograde",
+  "version": "2.0.0",
+  "description": "DaVinci Resolve Studio Workflow Integration: AutoGrade",
+  "main": "main.js",
+  "private": true,
+  "scripts": {
+    "test": "node tests/core.test.js"
+  }
+}

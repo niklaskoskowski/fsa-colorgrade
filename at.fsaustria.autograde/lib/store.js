@@ -1,0 +1,100 @@
+/*
+ * AutoGrade – Einstellungen und Analyse-Cache (pro Projekt + Timeline).
+ * Ablage: ~/Library/Application Support/AutoGrade/
+ */
+'use strict';
+const fs = require('fs');
+const os = require('os');
+const path = require('path');
+const { DEFAULT_PROFILES } = require('./cameras');
+
+const ROOT = path.join(os.homedir(), 'Library', 'Application Support', 'AutoGrade');
+const SETTINGS_FILE = path.join(ROOT, 'settings.json');
+
+const DEFAULT_SETTINGS = {
+  version: 2,
+  pipeline: 'groups', // 'groups' = Color Groups nach FSA-Doku · 'rcm' = Resolve Color Management
+  nodes: { exp: 'EXP', bal: 'BAL', contrast: 'CONTRAST', sat: 'SAT', look: 'LOOK' },
+  contrastMode: 'fit', // 'fit' = Kontrast + Pivot + Gamma · 'pivot' = nur Kontrast + Pivot (Felix-strikt)
+  satMethod: 'hsv', // 'hsv' = SAT-Node in HSV, nur Kanal 2 · 'cdl' = CDL-Sättigung
+  assignGroups: true,
+  useVersions: true, // vor dem ersten Eingriff eine eigene Grade-Version anlegen – der bisherige Grade bleibt erhalten
+  versionName: 'AutoGrade',
+  compactFallback: true, // Clips ohne Node-Baum: Korrektur als eine CDL in Node 1 (nur bei unberührten Clips)
+  sceneReferredAnalysis: true,
+  templatePath: null,
+  mode: 'konservativ',
+  strength: 0.8,
+  exposureTarget: 0.42,
+  blackTarget: 0.035,
+  highlightTarget: 0.93,
+  deadbandStops: 0.15,
+  wbMode: 'match',
+  wbNeutralBlend: 0.35,
+  skinWeight: 0.5,
+  satMatch: true,
+  sampleFps: 2,
+  maxSamplesPerClip: 16,
+  dynamicStops: 1.0,
+  wbDriftThreshold: 0.15,
+  applyInputColorSpace: true,
+  setClipColors: true,
+  setMarkers: true,
+  proxyWidth: 640,
+  look: { preset: 'summer_track', intensity: 75 },
+  lutDir: '/Library/Application Support/Blackmagic Design/DaVinci Resolve/LUT/AutoGrade',
+  profiles: DEFAULT_PROFILES,
+};
+
+function ensureDir(p) {
+  fs.mkdirSync(p, { recursive: true });
+}
+
+function readJson(file, fallback) {
+  try {
+    return JSON.parse(fs.readFileSync(file, 'utf8'));
+  } catch (_) {
+    return fallback;
+  }
+}
+
+function writeJson(file, data) {
+  ensureDir(path.dirname(file));
+  const tmp = `${file}.tmp`;
+  fs.writeFileSync(tmp, JSON.stringify(data, null, 2));
+  fs.renameSync(tmp, file);
+}
+
+function loadSettings() {
+  const s = readJson(SETTINGS_FILE, {});
+  if (s.version !== DEFAULT_SETTINGS.version) { delete s.profiles; s.version = DEFAULT_SETTINGS.version; }
+  const merged = { ...DEFAULT_SETTINGS, ...s, nodes: { ...DEFAULT_SETTINGS.nodes, ...(s.nodes || {}) }, look: { ...DEFAULT_SETTINGS.look, ...(s.look || {}) } };
+  if (!Array.isArray(merged.profiles) || !merged.profiles.length) merged.profiles = DEFAULT_PROFILES;
+  return merged;
+}
+
+function saveSettings(patch) {
+  const cur = loadSettings();
+  const next = { ...cur, ...patch, nodes: { ...cur.nodes, ...((patch && patch.nodes) || {}) } };
+  writeJson(SETTINGS_FILE, next);
+  return next;
+}
+
+const safe = (s) => String(s || 'unbenannt').replace(/[^\w.\- ]+/g, '_').slice(0, 80);
+
+function stateFile(projectName, timelineName) {
+  return path.join(ROOT, 'state', safe(projectName), `${safe(timelineName)}.json`);
+}
+
+function loadState(projectName, timelineName) {
+  const st = readJson(stateFile(projectName, timelineName), null);
+  return st && st.items ? st : { items: {} };
+}
+
+function saveState(projectName, timelineName, state) {
+  writeJson(stateFile(projectName, timelineName), state);
+}
+
+module.exports = {
+  ROOT, DEFAULT_SETTINGS, loadSettings, saveSettings, loadState, saveState, ensureDir, writeJson, readJson,
+};
