@@ -16,9 +16,11 @@ const { wbLogs } = require('./analyze');
 
 const MODES = {
   konservativ: { maxExp: 1.0, deadband: 0.2, maxLift: 0.8, maxCrush: 2.0, maxRoll: 1.5, maxBoost: 0.7,
-    maxWb: 0.3, satMin: 0.88, satMax: 1.25, skinMaxDeg: 10, cMin: 0.8, cMax: 1.45, maxHl: 0.5 },
+    maxWb: 0.3, satMin: 0.88, satMax: 1.25, skinMaxDeg: 10, cMin: 0.8, cMax: 1.45, maxHl: 0.5,
+    darkGainMax: 1.6, darkGammaUi: 0.05 },
   voll: { maxExp: 2.5, deadband: 0.1, maxLift: 1.5, maxCrush: 3.0, maxRoll: 2.5, maxBoost: 1.2,
-    maxWb: 0.8, satMin: 0.8, satMax: 1.4, skinMaxDeg: 20, cMin: 0.7, cMax: 1.8, maxHl: 1 },
+    maxWb: 0.8, satMin: 0.8, satMax: 1.4, skinMaxDeg: 20, cMin: 0.7, cMax: 1.8, maxHl: 1,
+    darkGainMax: 2.2, darkGammaUi: 0.08 },
 };
 const DEFAULT_TARGETS = { exposureTarget: 0.42, blackTarget: 0.035, highlightTarget: 0.93 };
 // Sättigung: Ziel für das 75. Perzentil der Chroma (YCbCr, Display) bunter Bildteile
@@ -103,6 +105,39 @@ function skinGains(skin, maxDeg) {
 
 const stopsOf = (d) => CM.displayToStops(CM.clamp(d, 0.004, 0.995));
 const diOf = (d) => CM.diEncode(CM.displayToScene(CM.clamp(d, 0.004, 0.995)));
+const dispOf = (x) => CM.sceneToDisplay(Math.max(CM.diDecode(x), 0));
+
+/**
+ * EXP-Node als Wheels (Resolve, im Timeline-Signal = DaVinci Intermediate):
+ *   y = (gain · x + offset) ^ (1 / (1 + gamma))      gamma = gespeicherter Wert (Panel = ×4)
+ * Gain/Gamma bekommen in Y, R, G, B denselben Wert (wie das Master-Rad) – Lift bleibt neutral.
+ */
+const expMap = (x, e) => Math.pow(Math.max(x * e.gain + e.offset, 0), 1 / (1 + e.gamma));
+
+/**
+ * Felix' Reihenfolge für ganz dunkle Szenen – statt die Schatten (Lift) hochzuziehen:
+ * 1 Offset, 2 Gain, 3 Highlights, 4 nochmal Gain, 5 Mitten mit Gamma dezent anheben.
+ * x*: DI-Werte des unkorrigierten Bildes; T: Zielwerte (Display); hotOf(display p99) → 0…1.
+ */
+function darkSceneExp(xb, xm, xw, x99, T, mode, k, hotOf) {
+  const yb = diOf(T.blackTarget), yw = diOf(Math.min(T.highlightTarget, 0.9)), ym = diOf(T.exposureTarget);
+  // 1 + 2: Schwarz → Ziel, Weiß → Ziel (Offset nur nach oben, Gain begrenzt)
+  let gain = CM.clamp((yw - yb) / Math.max(xw - xb, 0.05), 1, mode.darkGainMax);
+  let offset = CM.clamp(yb - gain * xb, 0, mode.maxExp * CM.STOP_DI);
+  // Mitten nicht über das Ziel schieben – den Rest macht Gamma dezent
+  if (xm > 0.01) gain = CM.clamp(Math.min(gain, (ym - offset) / xm), 1, mode.darkGainMax);
+  gain = 1 + (gain - 1) * k; offset *= k;
+  // 3: Highlights auf dem so aufgehellten Bild
+  const hot = hotOf(dispOf(x99 * gain + offset));
+  // 4: Gain nachziehen – die Highlights holen die Spitze zurück
+  if (hot > 0) gain = Math.min(gain * (1 + 0.05 * hot), 1 + (mode.darkGainMax - 1) * Math.max(k, 0.01) + 0.05);
+  // 5: Mitten dezent per Gamma
+  let gamma = 0;
+  const base = xm * gain + offset;
+  if (base > 0.01 && base < ym && ym < 1) gamma = Math.log(base) / Math.log(ym) - 1;
+  gamma = CM.clamp(gamma, 0, (mode.darkGammaUi / 4) * k);
+  return { gain, offset, gamma, hot };
+}
 const shifted = (d, ev) => CM.sceneToDisplay(CM.displayToScene(CM.clamp(d, 0.004, 0.995)) * Math.pow(2, ev));
 
 /**
@@ -132,7 +167,8 @@ function fitContrast(xs, xm, xh, ys, yh, strict, lim) {
 
 /** Wendet eine Korrektur auf einen DI-Wert (DWG) an – für Tests, Vorschau und Simulation. */
 function applyToDI(rgb, c) {
-  let v = rgb.map((x) => x + c.num.expOffset);
+  const e = { gain: c.num.expGain ?? 1, offset: c.num.expOffset, gamma: c.num.expGamma ?? 0 };
+  let v = rgb.map((x) => expMap(x, e));
   v = v.map((x, i) => CM.diEncode(Math.max(CM.diDecode(x), 0) * c.num.balGain[i]));
   v = v.map((x) => Math.pow(Math.max(x * c.num.slope + c.num.offset, 0), c.num.power));
   const mx = Math.max(...v);
@@ -179,7 +215,8 @@ function computeCorrections(clips, s) {
     const clipped = (m.clipFrac || 0) > 0.01 || p98 >= 0.985;
 
     // EXP – Motivbelichtung (ohne Himmel/Spitzlichter)
-    let dm = stopsOf(T.exposureTarget) - stopsOf(subj);
+    const dmRaw = stopsOf(T.exposureTarget) - stopsOf(subj);
+    let dm = dmRaw;
     if (Math.abs(dm) <= mode.deadband) dm = 0; else dm -= Math.sign(dm) * mode.deadband * 0.5;
     dm = CM.clamp(dm, -mode.maxExp, mode.maxExp);
 
@@ -203,7 +240,23 @@ function computeCorrections(clips, s) {
     xm = CM.clamp(xm, xs + 0.04, 0.95); xh = Math.max(xh, xm + 0.04);
     const ys = CM.clamp(x0[0] + ds * k * S, 0.02, xm - 0.02);
     const yh = CM.clamp(x0[2] + dh * k * S, xm + 0.02, 0.98);
-    const con = fitContrast(xs, xm, xh, ys, yh, s.contrastMode === 'pivot', mode);
+    // Highlights: wie heiß ist die Spitze nach der Belichtung? (0…1, für den Highlights-Regler)
+    const p99 = m.p99 != null ? m.p99 : p98;
+    const clipF = m.clipFrac || 0;
+    const hotOf = (d99) => { let h = CM.clamp((d99 - 0.86) / 0.10, 0, 1); if (clipF > 0.003) h = Math.max(h, 0.85); return h; };
+
+    // Ganz dunkle Szene → EXP macht Offset/Gain/Gamma (Felix), CONTRAST bleibt neutral
+    const dark = s.darkSceneWheels !== false && dmRaw >= 1.0 && p98 < 0.8;
+    let exp = { gain: 1, offset: dm * k * S, gamma: 0 }, sh99 = shifted(p99, dm * k), con;
+    if (dark) {
+      const d = darkSceneExp(x0[0], x0[1], x0[2], diOf(p99), T, mode, k, hotOf);
+      exp = { gain: d.gain, offset: d.offset, gamma: d.gamma };
+      sh99 = dispOf(diOf(p99) * d.gain + d.offset);
+      con = { slope: 1, offset: 0, power: 1, pivot: expMap(x0[1], exp) };
+      notes.push(`Dunkle Szene: Offset ${(exp.offset / S).toFixed(2)} EV, Gain ${exp.gain.toFixed(2)}, Gamma ${(exp.gamma * 4).toFixed(3)} – Lift unverändert`);
+    } else {
+      con = fitContrast(xs, xm, xh, ys, yh, s.contrastMode === 'pivot', mode);
+    }
 
     // BAL – Weißabgleich + Hautton (linear)
     let g = [0, 0, 0];
@@ -226,7 +279,8 @@ function computeCorrections(clips, s) {
     const ch = satOf(m);
     const satT = Number.isFinite(s.satTarget) ? s.satTarget : SAT.target;
     if (Number.isFinite(ch) && ch > 0.01) {
-      const pred = ch * con.slope;
+      const effSlope = con.slope * exp.gain; // dunkle Szene: der Gain im EXP hebt die Chroma mit an
+      const pred = ch * effSlope;
       let gAbs = Math.pow(CM.clamp(satT / pred, mode.satMin, mode.satMax), SAT.absWeight);
       if (m.grayWorld) gAbs = Math.min(gAbs, 1.05); // kaum Neutralflächen: oft ohnehin bunt/unsicher
       let gCam = 1;
@@ -235,8 +289,8 @@ function computeCorrections(clips, s) {
       }
       sat = gAbs * gCam;
       // Grenzen: keine Neonfarben, Haut nicht übersättigen
-      if (Number.isFinite(m.chP95) && m.chP95 * con.slope * sat > SAT.neonCap) { sat = Math.max(SAT.neonCap / (m.chP95 * con.slope), mode.satMin); notes.push('Sättigung begrenzt (Neon)'); }
-      if (m.skin && m.skin.mag * con.slope * sat > SAT.skinCap) { sat = Math.max(Math.min(sat, SAT.skinCap / (m.skin.mag * con.slope)), mode.satMin); notes.push('Sättigung begrenzt (Haut)'); }
+      if (Number.isFinite(m.chP95) && m.chP95 * effSlope * sat > SAT.neonCap) { sat = Math.max(SAT.neonCap / (m.chP95 * effSlope), mode.satMin); notes.push('Sättigung begrenzt (Neon)'); }
+      if (m.skin && m.skin.mag * effSlope * sat > SAT.skinCap) { sat = Math.max(Math.min(sat, SAT.skinCap / (m.skin.mag * effSlope)), mode.satMin); notes.push('Sättigung begrenzt (Haut)'); }
       sat = CM.clamp(1 + (CM.clamp(sat, mode.satMin, mode.satMax) - 1) * k, mode.satMin, mode.satMax);
       if (sat > 1.03) notes.push(`Sättigung +${Math.round((sat - 1) * 100)} %`);
       else if (sat < 0.97) notes.push(`Sättigung −${Math.round((1 - sat) * 100)} %`);
@@ -245,17 +299,13 @@ function computeCorrections(clips, s) {
     // EXP-Highlights: weicher Rolloff, wenn die Lichter nach der Belichtung überstrahlen
     let hl = null;
     if (s.highlightRolloff !== false) {
-      const p99 = m.p99 != null ? m.p99 : p98;
-      const sh99 = shifted(p99, dm * k);
-      const clipF = m.clipFrac || 0;
       // Ersatz-LUT (unsichtbar für den Coloristen → vorsichtig, in Vierteln für wiederverwendbare Dateien)
       let a = CM.clamp((sh99 - 0.94) / 0.05, 0, 1);
       if (clipF > 0.003) a = Math.max(a, 0.25);
       if (clipF > 0.12) a = Math.min(a, 0.75); // große ausgefressene Flächen nicht grau ziehen
       a = Math.round(CM.clamp(a * mode.maxHl * k, 0, 1) * 4) / 4;
       // Highlights-Regler (sichtbar, von Hand änderbar → kräftiger). Felix: heißes Außenbild ≈ −50.
-      let hot = CM.clamp((sh99 - 0.86) / 0.10, 0, 1);
-      if (clipF > 0.003) hot = Math.max(hot, 0.85);
+      const hot = hotOf(sh99);
       const hMax = (Number.isFinite(s.highlightsMax) ? s.highlightsMax : 70) * (s.mode === 'voll' ? 1.25 : 1);
       const slider = -Math.min(100, Math.round((hot * hMax * k) / 5) * 5);
       if (a > 0 || slider < 0) {
@@ -267,9 +317,16 @@ function computeCorrections(clips, s) {
 
     const f = (v) => (Math.abs(v) < 5e-7 ? 0 : v).toFixed(6);
     const tri = (v) => `${f(v)} ${f(v)} ${f(v)}`;
-    const num = { expOffset: dm * k * S, balGain: g.map((v) => Math.pow(2, v)), slope: con.slope, offset: con.offset, power: con.power, sat };
+    const num = {
+      expOffset: exp.offset, expGain: exp.gain, expGamma: exp.gamma,
+      balGain: g.map((v) => Math.pow(2, v)), slope: con.slope, offset: con.offset, power: con.power, sat,
+    };
+    const expPow = 1 / (1 + exp.gamma);
     out.set(c.id, {
-      exposureStops: +(dm * k).toFixed(3),
+      exposureStops: +((dark ? expMap(x0[1], exp) - x0[1] : exp.offset) / S).toFixed(3),
+      dark,
+      // EXP als Wheels: Offset (DI-Signal), Gain und Gamma (gespeichert) – alle Kanäle gleich
+      expWheels: { offset: +exp.offset.toFixed(6), gain: +exp.gain.toFixed(5), gamma: +exp.gamma.toFixed(5) },
       shadowStops: +(ds * k).toFixed(3), highlightStops: +(dh * k).toFixed(3),
       contrast: +con.slope.toFixed(3), pivot: +con.pivot.toFixed(3), power: +con.power.toFixed(3),
       wbGains: g.map((v) => +v.toFixed(4)),
@@ -277,14 +334,14 @@ function computeCorrections(clips, s) {
       highlights: hl,
       notes, num,
       cdl: {
-        exp: { ...IDENTITY_CDL, Offset: tri(num.expOffset) },
+        exp: { ...IDENTITY_CDL, Slope: tri(exp.gain), Offset: tri(exp.offset), Power: tri(expPow) },
         bal: { ...IDENTITY_CDL, Slope: num.balGain.map(f).join(' ') },
         contrast: { Slope: tri(con.slope), Offset: tri(con.offset), Power: tri(con.power), Saturation: '1' },
         // Kompaktmodus (kein Node-Baum): alles in einem Node. Balance als Log-Offset (= Gain in linear).
         compact: {
-          Slope: tri(con.slope),
-          Offset: g.map((v) => f(con.slope * (num.expOffset + v * S) + con.offset)).join(' '),
-          Power: tri(con.power), Saturation: f(sat),
+          Slope: tri(con.slope * exp.gain),
+          Offset: g.map((v) => f(con.slope * (exp.offset + v * S) + con.offset)).join(' '),
+          Power: tri(con.power * expPow), Saturation: f(sat),
         },
         sat: s.satMethod === 'cdl' ? { ...IDENTITY_CDL, Saturation: f(sat) } : { ...IDENTITY_CDL, Slope: tri(sat) },
       },
@@ -295,5 +352,5 @@ function computeCorrections(clips, s) {
 
 module.exports = {
   MODES, DEFAULT_TARGETS, IDENTITY_CDL, CHECK_DEFAULTS, computeCorrections, skinGains, normalizeGains, fitContrast, applyToDI,
-  assessClip, nrRecommendation, highlightCurve, highlightCube, highlightFileName,
+  assessClip, nrRecommendation, highlightCurve, highlightCube, highlightFileName, expMap, darkSceneExp,
 };

@@ -35,6 +35,7 @@ const DEFAULT_SETTINGS = {
   satMatch: true,
   satTarget: 0.13, // Ziel-Chroma (75. Perzentil bunter Bildteile, Display)
   highlightRolloff: true, // EXP: Highlights-Regler (bzw. Ersatz-LUT), wenn Lichter überstrahlen
+  darkSceneWheels: true, // ganz dunkle Szenen: EXP Offset → Gain → Highlights → Gain → Gamma (kein Lift), CONTRAST neutral
   highlightsMax: 70, // Highlights-Regler bei voll überstrahlten Lichtern und Stärke 100 % (Felix: heißes Außenbild ≈ −50)
   // Sicherheitsebene CST: unplausible Bilder markieren und erst einmal in die Rec.709-Gruppe legen
   cstFallback: true,

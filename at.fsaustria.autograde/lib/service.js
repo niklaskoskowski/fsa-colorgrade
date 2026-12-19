@@ -281,6 +281,9 @@ async function restorePending(project) {
 // ---------- Regler über den Grade (DRX) ----------
 
 const sliderModeOn = (settings) => settings.sliderMode !== 'off' && DRX.hasZstd;
+const wheelsActive = (e) => !!e && (Math.abs(e.offset || 0) > 1e-9 || Math.abs(e.gamma || 0) > 1e-9 || Math.abs((e.gain ?? 1) - 1) > 1e-9);
+/** Hat AutoGrade im EXP etwas über den Grade gesetzt (Wheels ≠ neutral oder Highlights)? */
+const sliderActive = (st) => !!(st && st.slider && (st.slider.highlights || wheelsActive(st.slider.exp)));
 
 /** Mitte des längsten sichtbaren Bereichs (Timeline-Frame). */
 const midFrame = (t) => { const [a, b] = [...t.visible].sort((x, y) => (y[1] - y[0]) - (x[1] - x[0]))[0]; return Math.floor((a + b) / 2); };
@@ -536,13 +539,13 @@ async function prepareAnalysis(ids) {
       if (li) await R.tryCall(t.nodes.graph, 'SetLUT', li, idLut);
     }
 
-    // Highlights-Regler, den AutoGrade gesetzt hat, für die Messung auf 0
+    // EXP-Wheels und Highlights-Regler, die AutoGrade gesetzt hat, für die Messung neutral
     const fpsP = parseFloat(await R.call(c.timeline, 'GetSetting', 'timelineFrameRate')) || 25;
     for (const t of ready) {
       const st = state.items[t.id];
-      if (!st.slider || !st.slider.highlights || t.info.compact) continue;
-      const r = await patchClipGrade(c, t, [{ label: label(settings, 'exp'), type: DRX.CT.PRIMARY, set: { [DRX.P.HIGHLIGHTS]: null } }], fpsP);
-      if (r.ok) st.slider.highlights = 0;
+      if (!sliderActive(st) || t.info.compact) continue;
+      const r = await patchClipGrade(c, t, [DRX.expWheelEdit(label(settings, 'exp'), null, 0, settings.sliderCalib)], fpsP);
+      if (r.ok) st.slider = { ...st.slider, highlights: 0, exp: { offset: 0, gain: 1, gamma: 0 } };
     }
 
     // Rauschen: Standbilder in voller Auflösung (vor dem Abschalten des Post-Clips → Display wie beim Graden)
@@ -682,30 +685,39 @@ async function applyCorrections(opts = {}) {
       const notes = [...r.notes];
       const noiseFlag = isStillImage(st.fileName) ? null : assessClip(st.m, settings).find((f) => f.code === 'noise');
       const noisy = !!noiseFlag;
-      // Regler direkt im Grade: Highlights (EXP) und Temporal NR (NR) – geht das nicht, greifen LUT bzw. NR-Vorlage
-      let sliderHl = false, sliderNr = false;
+      // Regler direkt im Grade: EXP als Wheels (Offset, Gain, Gamma – alle 4 Werte gleich – und Highlights),
+      // Temporal NR im Node NR. Geht das nicht, greifen CDL/LUT bzw. NR-Vorlage.
+      let sliderHl = false, sliderNr = false, expByWheels = false;
       if (useSliders && !t.info.compact) {
         const edits = [];
         const hlVal = r.highlights ? r.highlights.slider : 0;
-        if (hlVal !== ((st.slider && st.slider.highlights) || 0)) {
-          edits.push({ label: label(settings, 'exp'), type: DRX.CT.PRIMARY, set: { [DRX.P.HIGHLIGHTS]: hlVal || null } });
-        }
+        const prev = st.slider || {};
+        const sameExp = prev.exp && ['offset', 'gain', 'gamma'].every((k2) => Math.abs(prev.exp[k2] - r.expWheels[k2]) < 1e-6) && (prev.highlights || 0) === hlVal;
+        if (!sameExp) edits.push(DRX.expWheelEdit(label(settings, 'exp'), r.expWheels, hlVal, settings.sliderCalib));
         const nrLabel = label(settings, 'nr');
         if (noisy && !st.nrApplied && nrLabel && t.nodes.map[nrLabel]) edits.push(DRX.nrEdit(nrLabel, noiseFlag.rec, nrCorr));
-        // CDL zuerst setzen, damit der exportierte Grade sie schon enthält
-        for (const key of AUTO_KEYS) await R.setCDL(t.item, nodeIdx(t, settings, key), r.cdl[key]);
+        // CDL der anderen Nodes zuerst setzen, damit der exportierte Grade sie schon enthält (EXP läuft über die Wheels)
+        for (const key of AUTO_KEYS) if (key !== 'exp') await R.setCDL(t.item, nodeIdx(t, settings, key), r.cdl[key]);
         const res = edits.length ? await patchClipGrade(c, t, edits, fpsA) : { ok: true };
         if (res.ok) {
-          st.slider = { ...(st.slider || {}), highlights: hlVal };
-          sliderHl = true;
+          st.slider = { ...prev, highlights: hlVal, exp: { ...r.expWheels } };
+          sliderHl = true; expByWheels = true;
+          if (!sameExp && r.dark) {
+            const ui = DRX.expWheelUi(r.expWheels, settings.sliderCalib);
+            notes.push(`EXP-Wheels: Offset ${ui.offset.toFixed(2)}, Gain ${ui.gain.toFixed(2)}, Gamma ${ui.gamma.toFixed(3)} (Y=R=G=B)`);
+          }
           if (edits.some((e) => e.type === DRX.CT.MOTION)) {
             st.nrApplied = true;
             notes.push(`Temporal NR gesetzt: ${noiseFlag.rec.frames} Frames, Luma ${noiseFlag.rec.luma}, Chroma ${noiseFlag.rec.chroma}${nrCorr ? ' (Mo.Est. aus NR-Vorlage)' : ' – Mo.Est. Type von Hand auf Better'}`);
           }
           sliderNr = !!st.nrApplied;
           if (hlVal) notes.push(`Highlights-Regler ${hlVal}`);
+        } else if (prev.exp && wheelsActive(prev.exp)) {
+          // EXP hat schon Wheels von AutoGrade – keine CDL obendrauf (würde doppelt wirken), so lassen
+          expByWheels = true;
+          notes.push(`EXP nicht aktualisiert (${res.reason}) – letzte AutoGrade-Werte bleiben`);
         } else {
-          notes.push(`Regler nicht gesetzt (${res.reason}) – Ersatz: LUT/Marker`);
+          notes.push(`Regler nicht gesetzt (${res.reason}) – Ersatz: CDL/LUT/Marker`);
         }
       }
       // Rauschen: NR-Variante des Node-Baums (Temporal NR vorbereitet), nur wo AutoGrade den Baum gesetzt hat
@@ -718,7 +730,7 @@ async function applyCorrections(opts = {}) {
       }
       let ok = true;
       if (t.info.compact) ok = !!(await R.setCDL(t.item, 1, r.cdl.compact));
-      else for (const key of AUTO_KEYS) ok = !!(await R.setCDL(t.item, nodeIdx(t, settings, key), r.cdl[key])) && ok;
+      else for (const key of AUTO_KEYS) { if (key === 'exp' && expByWheels) continue; ok = !!(await R.setCDL(t.item, nodeIdx(t, settings, key), r.cdl[key])) && ok; }
       // Highlights: Regler (oben) oder Ersatz-LUT; eine eigene LUT wird entfernt, sobald der Regler greift
       const lutHl = !sliderHl && r.highlights && r.highlights.amount > 0 ? r.highlights : null;
       const hlRes = await setHighlightLut(t.nodes.graph, t.info.compact ? 1 : nodeIdx(t, settings, 'exp'), lutHl, settings, idLut);
@@ -1086,10 +1098,10 @@ async function resetClip(id) {
     }
     await setHighlightLut(t.nodes.graph, t.info.compact ? 1 : nodeIdx(t, settings, 'exp'), null, settings, ensureLut(settings, 'identity', 0));
     const st0 = state.items[id] || {};
-    if (st0.slider && st0.slider.highlights && !t.info.compact) {
+    if (sliderActive(st0) && !t.info.compact) {
       const fps = parseFloat(await R.call(c.timeline, 'GetSetting', 'timelineFrameRate')) || 25;
-      const r = await patchClipGrade(c, t, [{ label: label(settings, 'exp'), type: DRX.CT.PRIMARY, set: { [DRX.P.HIGHLIGHTS]: null } }], fps);
-      if (r.ok) st0.slider.highlights = 0;
+      const r = await patchClipGrade(c, t, [DRX.expWheelEdit(label(settings, 'exp'), null, 0, settings.sliderCalib)], fps);
+      if (r.ok) st0.slider = { ...st0.slider, highlights: 0, exp: { offset: 0, gain: 1, gamma: 0 } };
     }
     await R.tryCall(t.item, 'ClearClipColor');
   } finally {
@@ -1282,6 +1294,33 @@ async function testSliders() {
       const cal = DRX.calibrateHighlights(ga, gb, V, highlightCurve);
       step('Highlights wirken (Lichter runter, Tiefen fast gleich)', !!cal && lowDelta < 0.02, cal ? { ...cal, lowDelta: +lowDelta.toFixed(4) } : { lowDelta });
       if (cal && lowDelta < 0.02) { store.saveSettings({ sliderCalib: { highlightsPerAmount: +cal.highlightsPerAmount.toFixed(1), at: new Date().toISOString(), resolve: rep.version } }); rep.calibrated = true; }
+      // EXP-Wheels: Gain 1.20 (Y=R=G=B) muss ×1.20 wirken (nicht ×1.44); Offset-Rad kalibrieren
+      const probe = async (wheels, name) => {
+        const pr = DRX.patchNodes(raw, [{ ...DRX.expWheelEdit(target.label || 'X', wheels, 0, { offsetPerStored: 1 }), ...target }]);
+        const f = path.join(tmp, `${name}.drx`), lut = path.join(tmp, `${name}.cube`);
+        fs.writeFileSync(f, DRX.writeClipBody(xml, pr.raw));
+        if (!(await R.tryCall(graph, 'ApplyGradeFromDRX', f, 0))) return null;
+        if (!(await R.tryCall(item, 'ExportLUT', lutType, lut)) || !fs.existsSync(lut)) return null;
+        const g = DRX.cubeGray(DRX.parseCube(fs.readFileSync(lut, 'utf8')));
+        // Wirkung im Eingangsraum: f(x) = vorher⁻¹(nachher(x)), gemittelt über die Mitten
+        const pts = g.filter(([x]) => x >= 0.3 && x <= 0.5).map(([x, y]) => [x, DRX.invertGray(ga, y)]).filter(([, fx]) => fx != null);
+        return pts.length ? pts : null;
+      };
+      const gp = await probe({ offset: 0, gain: 1.2, gamma: 0 }, 'gain');
+      const ratio = gp ? gp.reduce((a2, [x, fx]) => a2 + fx / x, 0) / gp.length : null;
+      const linear = ratio != null && Math.abs(ratio - 1.2) < 0.04;
+      step('Gain 1.20 (alle 4 gleich) wirkt ×1.20', linear, ratio != null ? +ratio.toFixed(3) : 'nicht messbar');
+      const STORED = 0.3;
+      const op = await probe({ offset: STORED, gain: 1, gamma: 0 }, 'offset');
+      const delta = op ? op.reduce((a2, [x, fx]) => a2 + (fx - x), 0) / op.length : null;
+      const kOff = delta != null ? delta / STORED : null;
+      const plausible = kOff != null && kOff > 0.05 && kOff < 0.6;
+      step('Offset-Rad: Wirkung pro Einheit', plausible, kOff != null ? { gemessen: +kOff.toFixed(4), standard: +DRX.OFFSET_SIGNAL_PER_STORED.toFixed(4) } : 'nicht messbar');
+      if (linear && plausible) {
+        const cur = store.loadSettings().sliderCalib || {};
+        store.saveSettings({ sliderCalib: { ...cur, offsetPerStored: +kOff.toFixed(5), at: new Date().toISOString(), resolve: rep.version } });
+        rep.offsetCalibrated = true;
+      }
     } else step('Wirkung messen (ExportLUT)', false, 'ExportLUT nicht verfügbar');
   } catch (e) {
     step('Fehler', false, e.message);

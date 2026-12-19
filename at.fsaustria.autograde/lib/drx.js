@@ -30,6 +30,15 @@ const P = {
   SATURATION: 0x06000005, // gespeichert = Panel / 50 (Panel 50 = 1.0)
   MIDTONE_DETAIL: 0x86000113, // 1:1
 };
+// Primary-Wheels (Resolve 21 render-verifiziert, davinci-resolve-mcp): R, G, B, Y(Master)
+const WHEEL = {
+  LIFT: [0x06000018, 0x06000019, 0x0600001a, 0x0600001b], // Panel = gespeichert × 2
+  GAIN: [0x0600001d, 0x0600001e, 0x0600001f, 0x06000020], // Panel = gespeichert (Multiplikation)
+  GAMMA: [0x06000022, 0x06000023, 0x06000024, 0x06000025], // Panel = gespeichert × 4; y = x^(1/(1+g))
+  OFFSET: [0x0600007d, 0x0600007e, 0x0600007f], // Panel = 25 + 25 × gespeichert (kein Master)
+};
+// Wirkung des Offset-Rads im Signal pro gespeicherter Einheit (Render-Messung Resolve 21: ≈ 1/6; Selbsttest kalibriert)
+const OFFSET_SIGNAL_PER_STORED = 1 / 6;
 const ME = {
   SPATIAL_LUMA: 0x0c400002, SPATIAL_CHROMA: 0x0c400003,
   FRAMES: 0x0c400007, // varint = Frames × 2
@@ -357,6 +366,35 @@ function calibrateHighlights(before, after, v, highlightCurveFn) {
 }
 
 // ---------- Übersetzung AutoGrade → Regler ----------
+/**
+ * EXP-Node als Wheels: Offset R=G=B, Gain und Gamma in Y=R=G=B (wie das Master-Rad, unabhängig von Lum Mix),
+ * Lift neutral, dazu der Highlights-Regler. wheels: { offset (DI-Signal), gain, gamma (gespeichert) }.
+ */
+function expWheelEdit(label, wheels, highlights, calib) {
+  const kOff = calib && Number.isFinite(calib.offsetPerStored) ? calib.offsetPerStored : OFFSET_SIGNAL_PER_STORED;
+  const w = wheels || { offset: 0, gain: 1, gamma: 0 };
+  const near = (a, b) => Math.abs(a - b) < 1e-6;
+  const set = {};
+  for (const id of WHEEL.LIFT) set[id] = null;
+  for (const id of WHEEL.GAIN) set[id] = near(w.gain, 1) ? null : w.gain;
+  for (const id of WHEEL.GAMMA) set[id] = near(w.gamma, 0) ? null : w.gamma;
+  for (const id of WHEEL.OFFSET) set[id] = near(w.offset, 0) ? null : w.offset / kOff;
+  set[P.HIGHLIGHTS] = highlights ? highlights : null;
+  return { label, type: CT.PRIMARY, set };
+}
+/** Panel-Werte (wie Resolve sie anzeigt) aus den Wheels – für Notizen und Tests. */
+function expWheelUi(wheels, calib) {
+  const kOff = calib && Number.isFinite(calib.offsetPerStored) ? calib.offsetPerStored : OFFSET_SIGNAL_PER_STORED;
+  return { offset: 25 + 25 * (wheels.offset / kOff), gain: wheels.gain, gamma: wheels.gamma * 4 };
+}
+/** Graurampe invertieren (monoton): Eingang, der den Ausgang y liefert. */
+function invertGray(ramp, y) {
+  for (let i = 1; i < ramp.length; i++) {
+    const [x0, y0] = ramp[i - 1], [x1, y1] = ramp[i];
+    if ((y >= y0 && y <= y1) || (y <= y0 && y >= y1)) return y1 === y0 ? x0 : x0 + ((y - y0) * (x1 - x0)) / (y1 - y0);
+  }
+  return null;
+}
 /** Highlight-Rolloff (amount 0…1) → Primaries-Regler „Highlights“ (negativ = Lichter zurückholen). */
 function highlightsSlider(amount, calib) {
   const k = calib && Number.isFinite(calib.highlightsPerAmount) ? calib.highlightsPerAmount : 60;
@@ -374,10 +412,10 @@ function nrEdit(label, rec, template) {
 }
 
 module.exports = {
-  CT, P, ME, DEFAULTS, hasZstd,
+  CT, P, ME, WHEEL, DEFAULTS, OFFSET_SIGNAL_PER_STORED, hasZstd,
   decode, encode, decodeBody, encodeBody, zstdRawFrame,
   readClipBody, writeClipBody, xmlTag,
   listNodes, hasKeyframes, roundTrips, patchNodes, extractCorrector, nodeParams, nodeParamsByIndex, readParams,
   parseCube, cubeGray, calibrateHighlights,
-  highlightsSlider, nrEdit,
+  highlightsSlider, nrEdit, expWheelEdit, expWheelUi, invertGray,
 };

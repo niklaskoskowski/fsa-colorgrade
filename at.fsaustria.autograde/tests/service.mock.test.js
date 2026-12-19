@@ -254,7 +254,7 @@ R.renderProxy = async (_p, _t, o) => {
   assert.strictEqual(by().i3.status, 'dynamic');
   const c1 = items[0].cdl;
   assert(+c1['2'].Offset.split(' ')[0] > 0, 'EXP: Offset');
-  assert.strictEqual(c1['2'].Slope, '1 1 1');
+  assert(c1['2'].Slope.split(' ').every((v) => +v === 1), 'EXP (normale Szene): kein Gain');
   assert(c1['3'].Slope !== '1 1 1' && c1['3'].Offset === '0 0 0', 'BAL: nur Gain');
   assert(new Set(c1['4'].Slope.split(' ')).size === 1, 'CONTRAST: farbneutral');
   assert(new Set(c1['5'].Slope.split(' ')).size === 1 && c1['5'].Saturation === '1', 'SAT: HSV-Gain');
@@ -434,6 +434,30 @@ R.renderProxy = async (_p, _t, o) => {
   const gNeutral = D.readClipBody(items[1].gradeXml);
   assert(!D.nodeParams(gNeutral, 'EXP', D.CT.PRIMARY)[D.P.HIGHLIGHTS], 'Highlights für die Messung neutral');
   assert.strictEqual(D.nodeParams(gNeutral, 'NR', D.CT.MOTION)[D.ME.FRAMES].varint, 6);
+  // Ganz dunkle Szene: EXP als Wheels – Offset R=G=B, Gain/Gamma Y=R=G=B, kein Lift, keine CDL im EXP
+  const darkFrame = frame((u, v) => (v < 0.08 && u > 0.8 ? [0.62, 0.62, 0.62] : [0.01 + 0.25 * u * (1 - 0.6 * v), 0.01 + 0.25 * u * (1 - 0.6 * v), 0.01 + 0.25 * u * (1 - 0.6 * v)]));
+  items[1].cdl['2'] = { NodeIndex: '2', Slope: 'unberührt' };
+  await service.saveMeasurements([{ id: 'i2', m: agg(darkFrame) }]);
+  r = await service.applyCorrections();
+  const gd = D.readClipBody(items[1].gradeXml);
+  const pe = D.nodeParams(gd, 'EXP', D.CT.PRIMARY);
+  const vals = (ids) => ids.map((id) => (pe[id] ? pe[id].f32 : null));
+  const gain4 = vals(D.WHEEL.GAIN), gamma4 = vals(D.WHEEL.GAMMA), off3 = vals(D.WHEEL.OFFSET);
+  assert(gain4[0] > 1 && new Set(gain4).size === 1, `Gain Y=R=G=B: ${gain4}`);
+  assert(gamma4[0] > 0 && new Set(gamma4).size === 1, `Gamma Y=R=G=B: ${gamma4}`);
+  assert(off3[0] > 0 && new Set(off3).size === 1, `Offset R=G=B: ${off3}`);
+  assert(D.WHEEL.LIFT.every((id) => !pe[id]), 'kein Lift');
+  assert.strictEqual(items[1].cdl['2'].Slope, 'unberührt', 'keine CDL im EXP, wenn die Wheels gesetzt sind');
+  assert(r.items.find((x) => x.id === 'i2').corr.notes.some((n) => /EXP-Wheels: Offset/.test(n)));
+  const nA = items[1].graph.applied.length;
+  await service.applyCorrections();
+  assert.strictEqual(items[1].graph.applied.length, nA, 'gleiche Wheels → kein erneutes Anwenden');
+  await service.forgetAnalysis(['i2']);
+  await service.prepareAnalysis(['i2']);
+  const pn = D.nodeParams(D.readClipBody(items[1].gradeXml), 'EXP', D.CT.PRIMARY);
+  assert([...D.WHEEL.GAIN, ...D.WHEEL.GAMMA, ...D.WHEEL.OFFSET, D.P.HIGHLIGHTS].every((id) => !pn[id]), 'für die Messung neutral');
+  console.log('✓ Dunkle Szene: EXP-Wheels Offset/Gain/Gamma (alle 4 gleich), kein Lift, keine CDL im EXP, Messung neutral');
+
   // Keyframes im Grade → nicht anfassen, Ersatz-LUT
   items[1].gradeXml = fs.readFileSync(path.join(__dirname, 'fixtures', 'drx', 'keyframed-grade.drx'), 'utf8');
   const kfBefore = items[1].gradeXml;
@@ -442,6 +466,7 @@ R.renderProxy = async (_p, _t, o) => {
   assert.strictEqual(items[1].gradeXml, kfBefore);
   assert(r.items.find((x) => x.id === 'i2').corr.notes.some((n) => /Keyframes/.test(n)));
   assert(/AutoGrade_HL_/.test(items[1].graph.luts[2]), 'Ersatz: Highlights-LUT');
+  assert(items[1].cdl['2'].Offset !== undefined && items[1].cdl['2'].Slope !== 'unberührt', 'EXP-Wheels waren neutral → Belichtung per CDL');
   console.log('✓ Regler über den Grade: Highlights + Temporal NR gesetzt, Rest byte-genau, Messung neutral, Keyframes → Ersatz-LUT');
 
   // ---------- Standbilder: nie entrauschen ----------

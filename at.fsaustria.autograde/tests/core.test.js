@@ -64,7 +64,10 @@ t('Analyse erkennt Unterbelichtung und warmen Stich', () => {
   // Nach Anwendung der Gains ist das Neutral (in DWG) wieder grau
   const n = CM.apply3(CM.M709_TO_DWG, agg.neutral).map((v, i) => v * Math.pow(2, c.wbGains[i]));
   assert(Math.abs(Math.log2(n[0] / n[1])) < 0.02 && Math.abs(Math.log2(n[2] / n[1])) < 0.02, `n ${n}`);
-  assert(/^1\.0\d+ 0\.9\d+ |^0\.9\d+ /.test(c.cdl.bal.Slope) && c.cdl.exp.Offset.split(' ').every((v) => +v > 0));
+  assert(/^1\.0\d+ 0\.9\d+ |^0\.9\d+ /.test(c.cdl.bal.Slope));
+  // EXP hebt an (Offset und/oder Gain), alle Kanäle gleich
+  const eo = c.cdl.exp.Offset.split(' '), es = c.cdl.exp.Slope.split(' ');
+  assert(new Set(eo).size === 1 && new Set(es).size === 1 && (+eo[0] > 0 || +es[0] > 1), JSON.stringify(c.cdl.exp));
 });
 
 t('Konservativ begrenzt stärker als voll', () => {
@@ -341,6 +344,39 @@ t('Standbilder werden erkannt', () => {
   const { isStillImage } = require('../lib/cameras');
   assert(isStillImage('Sponsor.JPG') && isStillImage('x.png') && isStillImage('a.tiff'));
   assert(!isStillImage('C0001.MP4') && !isStillImage('A001.R3D'));
+});
+
+t('Dunkle Szene (Felix): Offset → Gain → Highlights → Gain → Gamma, kein Lift', () => {
+  const { expMap } = require('../lib/correction');
+  const W = 160, H = 90;
+  const run = (fn, extra = {}) => {
+    const d = new Uint8ClampedArray(W * H * 4);
+    for (let y = 0; y < H; y++) for (let x = 0; x < W; x++) {
+      const i = (y * W + x) * 4, v = fn(x / W, y / H);
+      d[i] = d[i + 1] = d[i + 2] = Math.round(CM.clamp(v, 0, 1) * 255); d[i + 3] = 255;
+    }
+    const agg = A.aggregateClip([0, 5, 10].map((f) => ({ frame: f, m: A.analyzeFrame(d, W, H, []) })), DEFAULT_SETTINGS);
+    return { agg, c: computeCorrections([{ id: 'a', camera: 'x', m: agg }], { ...DEFAULT_SETTINGS, wbMode: 'neutral', ...extra }).get('a') };
+  };
+  // Nachtszene: tiefe Schatten, Motiv ~0.12, ein paar helle Lichter
+  const night = (u, v) => (v < 0.08 && u > 0.8 ? 0.62 : 0.01 + 0.25 * u * (1 - 0.6 * v));
+  const { agg, c } = run(night);
+  assert(c.dark, 'als dunkle Szene erkannt');
+  const w = c.expWheels;
+  assert(w.offset > 0 && w.gain > 1 && w.gamma >= 0 && w.gamma <= 0.05 / 4 + 1e-9, JSON.stringify(w));
+  assert.strictEqual(c.cdl.contrast.Slope, '1.000000 1.000000 1.000000', 'CONTRAST bleibt neutral');
+  assert.strictEqual(c.cdl.contrast.Offset, '0.000000 0.000000 0.000000');
+  const di = (d) => CM.diEncode(CM.displayToScene(d)), disp = (x) => CM.sceneToDisplay(CM.diDecode(x));
+  const e = { gain: w.gain, offset: w.offset, gamma: w.gamma };
+  const mid0 = agg.subj, mid1 = disp(expMap(di(mid0), e));
+  const blk1 = disp(expMap(di(Math.max(agg.p02, 0.005)), e));
+  assert(mid1 > mid0 * 1.5, `Mitten heller: ${mid0} → ${mid1}`);
+  assert(blk1 < 0.07, `Schwarz nicht hochgezogen: ${blk1}`);
+  // gleiche Szene in normaler Helligkeit → kein Dunkel-Modus, EXP nur Offset
+  const day = run((u, v) => 0.08 + 0.75 * u * (1 - 0.3 * v)).c;
+  assert(!day.dark && day.expWheels.gain === 1 && day.expWheels.gamma === 0);
+  // abschaltbar
+  assert(!run(night, { darkSceneWheels: false }).c.dark);
 });
 
 console.log(`\n${passed} Tests bestanden.`);

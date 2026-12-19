@@ -93,6 +93,19 @@ Format und Parameter-IDs: Reverse-Engineering von [davinci-resolve-mcp](https://
 
 *Diagnose → Update* (oder das orange **⬆ Update** oben) holt den neuesten Stand von `main` direkt aus GitHub und installiert ihn in den Plugin-Ordner; danach Plugin-Fenster neu öffnen. `setup.sh` übergibt den Plugin-Ordner dafür dem Benutzer – bestehende Installationen **einmal** neu mit `./setup.sh` installieren. Im Entwicklermodus (`--link`) stattdessen `git pull`.
 
+## Ganz dunkle Szenen (Felix)
+
+Liegt das Motiv mindestens eine Blende unter dem Ziel und bleiben auch die Lichter dunkel, zieht AutoGrade **nicht** die Schatten (Lift) hoch, sondern arbeitet im EXP-Node wie Felix:
+1. **Offset** – Schwarz auf den Schwarzpunkt,
+2. **Gain** – Weiß nach oben (Mitten höchstens bis zum Ziel),
+3. **Highlights** – Spitzen zurückholen,
+4. **Gain** nachziehen,
+5. **Gamma** – Mitten dezent anheben (max. 0.05, „Voll“ 0.08).
+
+CONTRAST bleibt dann neutral. Abschaltbar unter *Einstellungen → Tonwerte*.
+
+Im Regler-Modus steht EXP als echte Wheel-Werte im Panel: Offset R=G=B, **Gain und Gamma mit allen 4 Werten gleich (Y R G B)** – wie mit dem Master-Rad, unabhängig von Lum Mix. Lift bleibt neutral. (Die API-CDL landet dagegen nur in R/G/B.) Der Selbsttest prüft, dass Gain 1.20 auch ×1.20 wirkt, und kalibriert das Offset-Rad.
+
 ## Sättigung
 
 SAT zielt auf ein absolutes Chroma-Niveau der bunten Bildteile (75. Perzentil, Ziel 0.13, einstellbar), berücksichtigt, dass CONTRAST die Chroma schon mit anhebt, gleicht Kameras untereinander an und begrenzt bei Neonfarben und Hauttönen.

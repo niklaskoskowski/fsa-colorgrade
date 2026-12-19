@@ -258,6 +258,7 @@
             <input data-key="blackTarget" type="number" min="0" max="0.1" step="0.005"></label>
           <label class="row">Lichter: Weißpunkt
             <input data-key="highlightTarget" type="number" min="0.8" max="1" step="0.01"></label>
+          <label class="row check"><input data-key="darkSceneWheels" type="checkbox"> Dunkle Szenen: Offset → Gain → Highlights → Gamma im EXP (kein Lift)</label>
           <label class="row">Toleranz ohne Korrektur (Blenden)
             <input data-key="deadbandStops" type="number" min="0" max="1" step="0.05"></label>
         </div>
@@ -329,8 +330,9 @@
           <p class="muted small">Die Resolve-API kann nur CDL und LUT setzen. AutoGrade setzt <b>Highlights</b> (EXP) und <b>Temporal NR</b> (NR) trotzdem:
             Grade des Clips als Still exportieren, nur diese Nodes ändern, zurückschreiben – alle anderen Nodes bleiben byte-genau.
             Clips mit Keyframes oder Magic Mask werden nicht angefasst (dann Ersatz-LUT bzw. Marker).</p>
-          <p class="muted small">Selbsttest am Clip unter dem Playhead: setzt Highlights −50, misst die Wirkung über eine exportierte LUT,
-            liest den Wert zurück, stellt den Original-Grade wieder her und kalibriert den Regler. Einmal pro Resolve-Version laufen lassen.</p>
+          <p class="muted small">Selbsttest am Clip unter dem Playhead: setzt nacheinander Highlights −50, Gain 1.20 (alle 4 Werte gleich) und Offset,
+            misst die Wirkung über eine exportierte LUT, liest die Werte zurück, stellt den Original-Grade wieder her und kalibriert das Offset-Rad.
+            Einmal pro Resolve-Version laufen lassen.</p>
           <div class="btn-group">
             <button id="btnSliderTest" class="ghost">Selbsttest starten</button>
             <span id="sliderTestState" class="muted small"></span>
