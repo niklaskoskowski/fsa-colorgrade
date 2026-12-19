@@ -482,5 +482,57 @@ R.renderProxy = async (_p, _t, o) => {
   assert(!i6.flags.some((f) => f.code === 'noise' || f.code === 'nrApplied'), JSON.stringify(i6.flags));
   assert(!D.nodeParams(D.readClipBody(img.gradeXml), 'NR', D.CT.MOTION) || D.nodeParams(D.readClipBody(img.gradeXml), 'NR', D.CT.MOTION)[D.ME.FRAMES].varint === 4, 'NR-Node des Bildes unverändert');
   console.log('✓ Standbilder (JPG): kein Rauschen, kein NR');
+
+  // ---------- Scopes prüfen: dunkle Event-Szene, Resolve reagiert anders als das Modell ----------
+  {
+    const CM = require('../lib/colormath');
+    const { expMap } = require('../lib/correction');
+    const di = (d) => CM.diEncode(CM.displayToScene(Math.min(Math.max(d, 0.004), 0.995)));
+    const disp = (x) => CM.sceneToDisplay(Math.max(CM.diDecode(x), 0));
+    const SW = 160, SH = 90;
+    // Saal mit Beamer-Leinwand oben, Lichterkette (kleine geclippte Punkte), Publikum unten im Dunkeln
+    const scene = (u, v) => {
+      if (((u * 37 + v * 53) * 97) % 1 < 0.006) return 1; // Lichterkette
+      if (v < 0.35 && u > 0.3 && u < 0.7) return 0.5; // Leinwand
+      return 0.015 + 0.11 * (1 - v) * (0.4 + u * 0.6);
+    };
+    const sceneFrame = () => {
+      const d = new Uint8ClampedArray(SW * SH * 4);
+      for (let y = 0; y < SH; y++) for (let x = 0; x < SW; x++) { const i = (y * SW + x) * 4, val = scene(x / SW, y / SH); d[i] = d[i + 1] = d[i + 2] = Math.round(val * 255); d[i + 3] = 255; }
+      return d;
+    };
+    const K_TRUE = (1 / 6) * 0.4; // „echtes“ Resolve: Offset wirkt nur 40 % so stark wie angenommen
+    const ev = makeItem('i8', 87000, 87100, 'C0099.MP4', { 'Camera Type': 'ILME-FX5' }, [...TREE]);
+    ev.gradeXml = makeGradeXml(TREE);
+    items.push(ev);
+    let grabs = 0;
+    service.setImageDecoder((file) => {
+      if (!/ag_scope_i8/.test(file)) return null;
+      grabs++;
+      const pe = D.nodeParams(D.readClipBody(ev.gradeXml), 'EXP', D.CT.PRIMARY) || {};
+      const val = (id, dflt) => (pe[id] ? pe[id].f32 : dflt);
+      const w = { gain: val(D.WHEEL.GAIN[3], 1), gamma: val(D.WHEEL.GAMMA[3], 0), offset: val(D.WHEEL.OFFSET[0], 0) * K_TRUE };
+      const src = sceneFrame(), out = new Uint8ClampedArray(src.length);
+      for (let i = 0; i < src.length; i += 4) { const o = Math.round(Math.min(1, disp(expMap(di(src[i] / 255), w))) * 255); out[i] = out[i + 1] = out[i + 2] = o; out[i + 3] = 255; }
+      return { data: out, w: SW, h: SH };
+    });
+    s = await service.scan();
+    const m0 = A.aggregateClip([0, 10, 20].map((f) => ({ frame: 87000 + f, m: A.analyzeFrame(sceneFrame(), SW, SH, []) })), { dynamicStops: 1, wbDriftThreshold: 0.15 });
+    await service.saveMeasurements([{ id: 'i8', m: m0 }]);
+    r = await service.applyCorrections();
+    const it8 = r.items.find((x) => x.id === 'i8');
+    assert(it8.corr && /Dunkle Szene/.test(it8.corr.notes.join(' ')), `als dunkle Szene erkannt: ${it8.corr && it8.corr.notes}`);
+    const pe = D.nodeParams(D.readClipBody(ev.gradeXml), 'EXP', D.CT.PRIMARY);
+    assert(!pe[D.P.HIGHLIGHTS] || pe[D.P.HIGHLIGHTS].f32 < 0, 'Highlights nur nach unten (Leinwand)');
+    assert(it8.scope && grabs >= 2, `Scopes gemessen: ${JSON.stringify(it8.scope)} (${grabs} Stills)`);
+    const errStops = Math.abs(Math.log2(CM.displayToScene(it8.scope.mid) / CM.displayToScene(it8.scope.want.mid)));
+    assert(errStops < 0.35, `Mitten im Ziel trotz falschem Offset-Modell: ${JSON.stringify(it8.scope)} (${errStops.toFixed(2)} EV daneben)`);
+    assert(it8.scope.black < 0.06, `Schwarz nicht milchig: ${it8.scope.black}`);
+    assert(it8.corr.notes.some((n) => /^Scopes:/.test(n)), 'Korrektur aus der Messung protokolliert');
+    const gainSet = D.nodeParams(D.readClipBody(ev.gradeXml), 'EXP', D.CT.PRIMARY)[D.WHEEL.GAIN[3]];
+    assert(gainSet && gainSet.f32 > 2, `Gain trägt die Mitten: ${gainSet && gainSet.f32}`);
+    console.log(`✓ Scopes geprüft: dunkle Event-Szene trifft das Ziel (${errStops.toFixed(2)} EV, Schwarz ${it8.scope.black}, Gain ${gainSet.f32.toFixed(2)}, ${grabs} Messungen)`);
+    service.setImageDecoder(null);
+  }
   console.log('\nAlle Ablauftests bestanden.');
 })().catch((e) => { console.error(e); process.exit(1); });

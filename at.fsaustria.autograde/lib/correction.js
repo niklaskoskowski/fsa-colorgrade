@@ -17,14 +17,81 @@ const { wbLogs } = require('./analyze');
 const MODES = {
   konservativ: { maxExp: 1.0, deadband: 0.2, maxLift: 0.8, maxCrush: 2.0, maxRoll: 1.5, maxBoost: 0.7,
     maxWb: 0.3, satMin: 0.88, satMax: 1.25, skinMaxDeg: 10, cMin: 0.8, cMax: 1.45, maxHl: 0.5,
-    darkGainMax: 1.6, darkGammaUi: 0.05 },
+    darkGainMax: 8, darkGammaUi: 0.05, maxDarkExp: 3 },
   voll: { maxExp: 2.5, deadband: 0.1, maxLift: 1.5, maxCrush: 3.0, maxRoll: 2.5, maxBoost: 1.2,
     maxWb: 0.8, satMin: 0.8, satMax: 1.4, skinMaxDeg: 20, cMin: 0.7, cMax: 1.8, maxHl: 1,
-    darkGainMax: 2.2, darkGammaUi: 0.08 },
+    darkGainMax: 12, darkGammaUi: 0.08, maxDarkExp: 4 },
 };
 const DEFAULT_TARGETS = { exposureTarget: 0.42, blackTarget: 0.035, highlightTarget: 0.93 };
 // Sättigung: Ziel für das 75. Perzentil der Chroma (YCbCr, Display) bunter Bildteile
 const SAT = { target: 0.13, absWeight: 0.6, neonCap: 0.42, skinCap: 0.16 };
+
+// ---------- Scope-Prüfung: gemessenes Ergebnis → EXP-Offset und CONTRAST nachführen ----------
+/**
+ * Eine Runde der Scope-Prüfung. state: { wheels, contrast {slope, offset, power}, sc, prev?: { sc, wheels }, r? }
+ *   sc: Messung des gegradeten Stills (Display, wie die Scopes): { p02, subj }
+ *   want: { mid, black } (Display)
+ * Belichtung → Offset im EXP (das Belichtungswerkzeug im Log-Raum), Schwarz → CONTRAST (Kontrast um das Motiv).
+ * Wie stark der Offset in Resolve wirklich wirkt (r), wird aus der vorigen Runde gelernt.
+ * Liefert { wheels, contrast, r, learned, changed, note }.
+ */
+function scopeAdjust(state, want, mode) {
+  const S = CM.STOP_DI;
+  const w = { ...state.wheels }, con = { ...state.contrast };
+  const outMid = diOf(state.sc.subj), outBlack = diOf(Math.max(state.sc.p02, 0.004));
+  const tMid = diOf(want.mid), tBlack = diOf(want.black);
+  // gelernt: beobachtete Änderung der Mitten pro angewendeter Offset-Änderung (DI)
+  let r = state.r || 1, learned = false;
+  if (state.prev) {
+    const ap = w.offset - state.prev.wheels.offset;
+    if (Math.abs(ap) > 0.01) {
+      const rr = (outMid - diOf(state.prev.sc.subj)) / ap;
+      if (rr > 0.1 && rr < 4) { r = rr; learned = true; }
+    }
+  }
+  const steps = [];
+  const errMid = tMid - outMid;
+  if (state.dark) {
+    // dunkle Szene: Abstand Schwarz→Mitte per Gain (wirkt ab 0), Schwarz per Offset
+    let changed = false;
+    if (Math.abs(errMid) >= 0.15 * S && outMid - outBlack > 0.005) {
+      const f = CM.clamp((tMid - tBlack) / (outMid - outBlack), 0.6, 2.5);
+      const g2 = CM.clamp(w.gain * (1 + (f - 1) * 0.9), 1, mode.darkGainMax);
+      if (Math.abs(g2 - w.gain) > 1e-3) { steps.push(`Gain ${w.gain.toFixed(2)}→${g2.toFixed(2)}`); w.gain = g2; changed = true; }
+      // Gain am Anschlag und noch zu dunkel → Mitten dezent per Gamma
+      if (f > 1 && w.gain >= mode.darkGainMax - 1e-6 && w.gamma < mode.darkGammaUi / 4) {
+        const g3 = mode.darkGammaUi / 4;
+        steps.push(`Gamma ${(w.gamma * 4).toFixed(3)}→${(g3 * 4).toFixed(3)}`); w.gamma = g3; changed = true;
+      }
+    }
+    const blackPred = outBlack * (w.gain / state.wheels.gain);
+    if (Math.abs(blackPred - tBlack) > 0.004) {
+      const dOffD = ((tBlack - blackPred) / r) * 0.9;
+      w.offset += dOffD; steps.push(`Offset ${dOffD > 0 ? '+' : '−'}${Math.abs(dOffD * r).toFixed(3)} (Schwarz)`); changed = true;
+    }
+    return { wheels: w, contrast: con, r, learned: false, changed, note: changed ? `Scopes: ${steps.join(', ')}` : 'Scopes ok' };
+  }
+  let dOff = 0;
+  if (Math.abs(errMid) >= 0.15 * S) {
+    // Grenzen gelten für die echte Wirkung (r), nicht für den Modellwert
+    const lo = (-0.5 * S) / r, hi = (((mode.maxDarkExp || mode.maxExp) + 0.5) * S) / r;
+    dOff = CM.clamp(w.offset + (errMid / r) * 0.9, lo, hi) - w.offset;
+    if (Math.abs(dOff) > 1e-4) { w.offset += dOff; steps.push(`Offset ${dOff > 0 ? '+' : '−'}${Math.abs((dOff * r) / S).toFixed(2)} EV`); }
+  }
+  // Schwarz nach der Offset-Änderung (wandert mit), dann per Kontrast um die Mitte auf den Schwarzpunkt
+  // erst die Belichtung (und den Offset-Effekt lernen), dann in der nächsten Runde das Schwarz
+  const midAfter = outMid, blackAfter = outBlack;
+  if (Math.abs(dOff) <= 1e-4 && Math.abs(blackAfter - tBlack) > 0.12 * S && midAfter - blackAfter > 0.03 && midAfter > tBlack + 0.03) {
+    const f = CM.clamp((midAfter - tBlack) / (midAfter - blackAfter), 0.75, 1.6);
+    if (Math.abs(f - 1) > 0.01 && con.slope * f <= mode.cMax * 1.3) {
+      con.offset = con.offset * f + midAfter * (1 - f);
+      con.slope *= f;
+      steps.push(`Kontrast ×${f.toFixed(2)} (Schwarz ${blackAfter > tBlack ? 'runter' : 'hoch'})`);
+    }
+  }
+  const changed = steps.length > 0;
+  return { wheels: w, contrast: con, r, learned, changed, note: changed ? `Scopes: ${steps.join(', ')}` : 'Scopes ok' };
+}
 
 // ---------- Highlight-Rolloff (EXP-Node, 1D-LUT in DaVinci Intermediate) ----------
 /** y = k + (x−k) / (1 + s·(x−k)) über dem Knie: stetig, Steigung 1 am Knie, monoton. */
@@ -115,27 +182,25 @@ const dispOf = (x) => CM.sceneToDisplay(Math.max(CM.diDecode(x), 0));
 const expMap = (x, e) => Math.pow(Math.max(x * e.gain + e.offset, 0), 1 / (1 + e.gamma));
 
 /**
- * Felix' Reihenfolge für ganz dunkle Szenen – statt die Schatten (Lift) hochzuziehen:
- * 1 Offset, 2 Gain, 3 Highlights, 4 nochmal Gain, 5 Mitten mit Gamma dezent anheben.
- * x*: DI-Werte des unkorrigierten Bildes; T: Zielwerte (Display); hotOf(display p99) → 0…1.
+ * Reihenfolge des Coloristen für ganz dunkle Szenen – statt die Schatten (Lift) hochzuziehen:
+ * 1 Offset (Schwarz exakt auf den Schwarzpunkt), 2 Gain (trägt die Mitten), 3 Highlights (was der Gain ins
+ * Clipping schiebt, nur große helle Flächen), 4 Gain nachziehen, 5 Gamma (Mitten dezent).
+ * Warum Gain: in DaVinci Intermediate liegen sehr dunkle Werte im linearen Fuß der Kurve – ein Offset hebt dort
+ * das Schwarz relativ viel stärker als die Mitten (milchig). Gain skaliert ab 0 und lässt das Schwarz unten.
+ * xb, xm, xhi: DI von Schwarz, Motiv, Motiv-Lichtern; need: Blenden fürs Motiv (inkl. Stärke).
  */
-function darkSceneExp(xb, xm, xw, x99, T, mode, k, hotOf) {
-  const yb = diOf(T.blackTarget), yw = diOf(Math.min(T.highlightTarget, 0.9)), ym = diOf(T.exposureTarget);
-  // 1 + 2: Schwarz → Ziel, Weiß → Ziel (Offset nur nach oben, Gain begrenzt)
-  let gain = CM.clamp((yw - yb) / Math.max(xw - xb, 0.05), 1, mode.darkGainMax);
-  let offset = CM.clamp(yb - gain * xb, 0, mode.maxExp * CM.STOP_DI);
-  // Mitten nicht über das Ziel schieben – den Rest macht Gamma dezent
-  if (xm > 0.01) gain = CM.clamp(Math.min(gain, (ym - offset) / xm), 1, mode.darkGainMax);
-  gain = 1 + (gain - 1) * k; offset *= k;
-  // 3: Highlights auf dem so aufgehellten Bild
-  const hot = hotOf(dispOf(x99 * gain + offset));
-  // 4: Gain nachziehen – die Highlights holen die Spitze zurück
-  if (hot > 0) gain = Math.min(gain * (1 + 0.05 * hot), 1 + (mode.darkGainMax - 1) * Math.max(k, 0.01) + 0.05);
-  // 5: Mitten dezent per Gamma
-  let gamma = 0;
-  const base = xm * gain + offset;
-  if (base > 0.01 && base < ym && ym < 1) gamma = Math.log(base) / Math.log(ym) - 1;
-  gamma = CM.clamp(gamma, 0, (mode.darkGammaUi / 4) * k);
+function darkSceneExp(xb, xm, xhi, need, T, mode, k, hotOf) {
+  const S = CM.STOP_DI;
+  const tb = diOf(T.blackTarget), tm = xm + need * S;
+  // 1 + 2: Schwarz → Schwarzpunkt (Offset), Motiv → +need (Gain)
+  let gain = CM.clamp((tm - tb) / Math.max(xm - xb, 0.01), 1, mode.darkGainMax);
+  let offset = tb - gain * xb;
+  // 3: Highlights auf das, was der Gain hochschiebt (Motiv-Lichter, z. B. Leinwand – keine Lichtpunkte)
+  const hot = hotOf(dispOf(xhi * gain + offset));
+  // 4: Gain nachziehen, Schwarz bleibt (Offset gleicht aus)
+  if (hot > 0) { const g2 = Math.min(gain * (1 + 0.06 * hot), mode.darkGainMax); offset -= (g2 - gain) * xb; gain = g2; }
+  // 5: Gamma dezent
+  const gamma = CM.clamp(0.004 * need, 0, mode.darkGammaUi / 4) * Math.min(1, k / 0.8);
   return { gain, offset, gamma, hot };
 }
 const shifted = (d, ev) => CM.sceneToDisplay(CM.displayToScene(CM.clamp(d, 0.004, 0.995)) * Math.pow(2, ev));
@@ -243,17 +308,21 @@ function computeCorrections(clips, s) {
     // Highlights: wie heiß ist die Spitze nach der Belichtung? (0…1, für den Highlights-Regler)
     const p99 = m.p99 != null ? m.p99 : p98;
     const clipF = m.clipFrac || 0;
-    const hotOf = (d99) => { let h = CM.clamp((d99 - 0.86) / 0.10, 0, 1); if (clipF > 0.003) h = Math.max(h, 0.85); return h; };
+    // Ausgefressene Fläche zählt erst ab 2 % des Bildes – einzelne Lichtquellen (Lampen, LEDs, Beamer) nicht
+    const hotOf = (d99) => { let h = CM.clamp((d99 - 0.86) / 0.10, 0, 1); if (clipF > 0.02) h = Math.max(h, 0.85); return h; };
 
-    // Ganz dunkle Szene → EXP macht Offset/Gain/Gamma (Felix), CONTRAST bleibt neutral
-    const dark = s.darkSceneWheels !== false && dmRaw >= 1.0 && p98 < 0.8;
+    // Ganz dunkle Szene (Motiv ≥ 1 Blende unter Ziel, Lichtquellen egal) → EXP: Offset/Gain/Gamma, CONTRAST neutral
+    const subjHi = Number.isFinite(m.subjHi) ? m.subjHi : p98;
+    const dark = s.darkSceneWheels !== false && dmRaw >= 1.0 && subjHi < 0.8;
     let exp = { gain: 1, offset: dm * k * S, gamma: 0 }, sh99 = shifted(p99, dm * k), con;
     if (dark) {
-      const d = darkSceneExp(x0[0], x0[1], x0[2], diOf(p99), T, mode, k, hotOf);
+      const need = CM.clamp(dmRaw - mode.deadband * 0.5, 0, mode.maxDarkExp) * k;
+      const d = darkSceneExp(x0[0], x0[1], diOf(subjHi), need, T, mode, k, hotOf);
       exp = { gain: d.gain, offset: d.offset, gamma: d.gamma };
-      sh99 = dispOf(diOf(p99) * d.gain + d.offset);
+      // Highlights-Regler aus den Motiv-Lichtern nach dem Gain (große helle Flächen wie eine Leinwand), nicht aus Lichtpunkten
+      sh99 = dispOf(diOf(subjHi) * d.gain + d.offset);
       con = { slope: 1, offset: 0, power: 1, pivot: expMap(x0[1], exp) };
-      notes.push(`Dunkle Szene: Offset ${(exp.offset / S).toFixed(2)} EV, Gain ${exp.gain.toFixed(2)}, Gamma ${(exp.gamma * 4).toFixed(3)} – Lift unverändert`);
+      notes.push(`Dunkle Szene: +${need.toFixed(1)} EV – Offset ${(exp.offset / S).toFixed(2)} EV (Schwarz), Gain ${exp.gain.toFixed(2)}, Gamma ${(exp.gamma * 4).toFixed(3)} – Lift unverändert`);
     } else {
       con = fitContrast(xs, xm, xh, ys, yh, s.contrastMode === 'pivot', mode);
     }
@@ -325,6 +394,8 @@ function computeCorrections(clips, s) {
     out.set(c.id, {
       exposureStops: +((dark ? expMap(x0[1], exp) - x0[1] : exp.offset) / S).toFixed(3),
       dark,
+      // Ziel für die Scope-Prüfung (Display): Motiv mit Stärke k Richtung Ziel, Schwarz auf den Schwarzpunkt
+      scopeWant: { mid: +dispOf(CM.lerp(x0[1], diOf(T.exposureTarget), k)).toFixed(4), black: T.blackTarget },
       // EXP als Wheels: Offset (DI-Signal), Gain und Gamma (gespeichert) – alle Kanäle gleich
       expWheels: { offset: +exp.offset.toFixed(6), gain: +exp.gain.toFixed(5), gamma: +exp.gamma.toFixed(5) },
       shadowStops: +(ds * k).toFixed(3), highlightStops: +(dh * k).toFixed(3),
@@ -352,5 +423,5 @@ function computeCorrections(clips, s) {
 
 module.exports = {
   MODES, DEFAULT_TARGETS, IDENTITY_CDL, CHECK_DEFAULTS, computeCorrections, skinGains, normalizeGains, fitContrast, applyToDI,
-  assessClip, nrRecommendation, highlightCurve, highlightCube, highlightFileName, expMap, darkSceneExp,
+  assessClip, nrRecommendation, highlightCurve, highlightCube, highlightFileName, expMap, darkSceneExp, scopeAdjust,
 };

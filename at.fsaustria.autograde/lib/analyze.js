@@ -9,7 +9,7 @@
 })(typeof self !== 'undefined' ? self : this, function (CM) {
   'use strict';
 
-  const ANALYSIS_VERSION = 5;
+  const ANALYSIS_VERSION = 6;
   const HI_CUT = 0.88; // ab hier: Himmel/Spitzlichter – zählen nicht zur Motivbelichtung
   const ZONES = { sh: [0.04, 0.25], mid: [0.25, 0.6], hi: [0.6, 0.93] };
 
@@ -92,6 +92,15 @@
       }
       return 1;
     };
+    // gewichtetes Perzentil (z. B. Motiv-Lichter ohne Lichtquellen/Spitzlichter)
+    const histPctW = (hh, total, p) => {
+      let acc = 0;
+      for (let k = 0; k < 256; k++) {
+        acc += hh[k];
+        if (acc >= total * p) return k / 255;
+      }
+      return 1;
+    };
     const histPct = (p) => {
       let acc = 0;
       for (let k = 0; k < 256; k++) {
@@ -145,6 +154,8 @@
     return {
       lum: histMedian(hist, wSum),
       subj: sSum > 0 ? histMedian(histS, sSum) : histMedian(hist, wSum),
+      // hellste Motivteile ohne Lichtquellen (> 0.88): „Weiß“ einer dunklen Szene
+      subjHi: sSum > 0 ? histPctW(histS, sSum, 0.95) : histPct(0.95),
       brightFrac: bright / n,
       zones,
       p01: histPct(0.01),
@@ -258,6 +269,7 @@
       p02: CM.percentile(valid.map((s) => (s.m.p02 != null ? s.m.p02 : s.m.p01)), 0.2),
       p98: CM.percentile(valid.map((s) => (s.m.p98 != null ? s.m.p98 : s.m.p99)), 0.8),
       brightFrac: CM.median(valid.map((s) => s.m.brightFrac || 0)),
+      subjHi: medianOf(valid, 'subjHi'),
       zones,
       expRange,
       p99: CM.percentile(valid.map((s) => s.m.p99), 0.9),

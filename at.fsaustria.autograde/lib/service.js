@@ -12,7 +12,8 @@ const path = require('path');
 const R = require('./resolve');
 const store = require('./store');
 const { detectCamera, allGroups, bitDepthOf, isStillImage, DISPLAY_GROUPS, REC709_GROUP } = require('./cameras');
-const { computeCorrections, assessClip, highlightCube, highlightFileName, IDENTITY_CDL } = require('./correction');
+const { computeCorrections, assessClip, highlightCube, highlightFileName, scopeAdjust, MODES, IDENTITY_CDL } = require('./correction');
+const Analyze = require('./analyze');
 const { ANALYSIS_VERSION } = require('./analyze');
 const Looks = require('./looks');
 const CST = require('./cst');
@@ -346,18 +347,59 @@ async function patchClipGrade(c, t, edits, fps) {
     if (DRX.hasKeyframes(raw)) return { ok: false, reason: 'Keyframes im Grade' };
     const r = DRX.patchNodes(raw, edits);
     if (r.missing.length) return { ok: false, reason: `Node fehlt: ${r.missing.join(', ')}` };
-    if (r.raw.equals(raw)) return { ok: true, changed: false };
+    if (r.raw.equals(raw)) return { ok: true, changed: false, raw };
     const out = file.replace(/\.drx$/i, '_ag.drx');
     fs.writeFileSync(out, DRX.writeClipBody(xml, r.raw));
     const applied = await R.tryCall(graph, 'ApplyGradeFromDRX', out, 0);
     try { fs.unlinkSync(out); } catch (_) { /* egal */ }
     if (!applied) return { ok: false, reason: 'Resolve hat den Grade nicht übernommen' };
     t.nodes = await R.nodeMap(t.item);
-    return { ok: true, changed: true };
+    return { ok: true, changed: true, raw: r.raw };
   } catch (e) {
     return { ok: false, reason: e.message };
   } finally {
     if (file) { try { fs.unlinkSync(file); } catch (_) { /* egal */ } }
+  }
+}
+
+// ---------- Scopes: das fertige Bild messen ----------
+let decodeImage = null; // (Datei) → { data: RGBA, w, h } – im Plugin über Electron nativeImage (main.js)
+const setImageDecoder = (fn) => { decodeImage = fn; };
+
+/**
+ * Misst den Clip so, wie die Scopes ihn zeigen: Still des gegradeten Bildes (inkl. Post-Clip DWG>709).
+ * Nodes nach SAT (LOOK, kreative Nodes) sind dafür kurz aus – gemessen wird die Primärkorrektur.
+ * nodes: Node-Liste aus dem Grade (DRX.listNodes) – nur Nodes, die an waren, werden wieder eingeschaltet.
+ */
+async function measureGraded(c, t, settings, fps, nodes) {
+  if (!decodeImage) return null;
+  const gallery = await R.tryCall(c.project, 'GetGallery');
+  const album = gallery && (await R.tryCall(gallery, 'GetCurrentStillAlbum'));
+  if (!album) return null;
+  if (!(await R.tryCall(c.timeline, 'SetCurrentTimecode', frameToTc(midFrame(t), fps)))) return null;
+  const satI = nodeIdx(t, settings, 'sat') || 0;
+  const off = (nodes || []).filter((n) => satI && n.index > satI && n.enabled).map((n) => n.index);
+  for (const i of off) await R.tryCall(t.nodes.graph, 'SetNodeEnabled', i, false);
+  const dir = path.join(GRADE_DIR, 'scope');
+  store.ensureDir(dir);
+  const known = new Set(fs.readdirSync(dir));
+  let png = null;
+  try {
+    const still = await R.tryCall(c.timeline, 'GrabStill');
+    if (!still) return null;
+    try { await R.tryCall(album, 'ExportStills', [still], dir, `ag_scope_${String(t.id).replace(/\W+/g, '').slice(0, 16)}`, 'png'); }
+    finally { await R.tryCall(album, 'DeleteStills', [still]); }
+    const fresh = fs.readdirSync(dir).filter((f) => !known.has(f));
+    png = fresh.find((f) => /\.png$/i.test(f));
+    for (const f of fresh) if (f !== png) { try { fs.unlinkSync(path.join(dir, f)); } catch (_) { /* egal */ } }
+    if (!png) return null;
+    const img = await decodeImage(path.join(dir, png));
+    if (!img || !img.data) return null;
+    const m = Analyze.analyzeFrame(img.data, img.w, img.h, []);
+    return { p02: m.p02, subj: m.subj, subjHi: m.subjHi, p99: m.p99, clipFrac: m.clipFrac };
+  } finally {
+    for (const i of off) await R.tryCall(t.nodes.graph, 'SetNodeEnabled', i, true);
+    if (png) { try { fs.unlinkSync(path.join(dir, png)); } catch (_) { /* egal */ } }
   }
 }
 
@@ -489,6 +531,7 @@ function publicItem(id, st, status, it, flags = []) {
       noise: st.m.noise || null,
     } : null,
     corr: st.corr || null,
+    scope: st.scope || null,
   };
 }
 
@@ -545,7 +588,7 @@ async function prepareAnalysis(ids) {
       const st = state.items[t.id];
       if (!sliderActive(st) || t.info.compact) continue;
       const r = await patchClipGrade(c, t, [DRX.expWheelEdit(label(settings, 'exp'), null, 0, settings.sliderCalib)], fpsP);
-      if (r.ok) st.slider = { ...st.slider, highlights: 0, exp: { offset: 0, gain: 1, gamma: 0 } };
+      if (r.ok) st.slider = { ...st.slider, highlights: 0, exp: { offset: 0, gain: 1, gamma: 0 }, base: null };
     }
 
     // Rauschen: Standbilder in voller Auflösung (vor dem Abschalten des Post-Clips → Display wie beim Graden)
@@ -664,6 +707,7 @@ async function applyCorrections(opts = {}) {
   const useSliders = sliderModeOn(settings);
   const nrCorr = useSliders ? nrTemplateCorrector(settings) : null;
   const fpsA = parseFloat(await R.call(c.timeline, 'GetSetting', 'timelineFrameRate')) || 25;
+  let learnedCalib = null; // in diesem Lauf gelernte Offset-Wirkung
 
   const back = await R.switchPage('color');
   const tStart = (await R.tryCall(c.timeline, 'GetStartFrame')) || 0;
@@ -692,7 +736,8 @@ async function applyCorrections(opts = {}) {
         const edits = [];
         const hlVal = r.highlights ? r.highlights.slider : 0;
         const prev = st.slider || {};
-        const sameExp = prev.exp && ['offset', 'gain', 'gamma'].every((k2) => Math.abs(prev.exp[k2] - r.expWheels[k2]) < 1e-6) && (prev.highlights || 0) === hlVal;
+        const ref = prev.base || prev.exp; // Scope-Korrektur verändert exp – verglichen wird mit der eigenen Rechnung
+        const sameExp = prev.exp && ref && ['offset', 'gain', 'gamma'].every((k2) => Math.abs(ref[k2] - r.expWheels[k2]) < 1e-6) && (prev.highlights || 0) === hlVal;
         if (!sameExp) edits.push(DRX.expWheelEdit(label(settings, 'exp'), r.expWheels, hlVal, settings.sliderCalib));
         const nrLabel = label(settings, 'nr');
         if (noisy && !st.nrApplied && nrLabel && t.nodes.map[nrLabel]) edits.push(DRX.nrEdit(nrLabel, noiseFlag.rec, nrCorr));
@@ -700,12 +745,52 @@ async function applyCorrections(opts = {}) {
         for (const key of AUTO_KEYS) if (key !== 'exp') await R.setCDL(t.item, nodeIdx(t, settings, key), r.cdl[key]);
         const res = edits.length ? await patchClipGrade(c, t, edits, fpsA) : { ok: true };
         if (res.ok) {
-          st.slider = { ...prev, highlights: hlVal, exp: { ...r.expWheels } };
+          st.slider = { ...prev, highlights: hlVal, exp: { ...(sameExp ? prev.exp : r.expWheels) }, base: { ...r.expWheels } };
           sliderHl = true; expByWheels = true;
-          if (!sameExp && r.dark) {
-            const ui = DRX.expWheelUi(r.expWheels, settings.sliderCalib);
+          // Scopes prüfen: fertiges Bild messen, Belichtung (EXP) und Schwarz (EXP-Offset bzw. CONTRAST) nachführen
+          if (!sameExp && settings.scopeCheck !== false && decodeImage) {
+            const mode = MODES[settings.mode] || MODES.konservativ;
+            let nodesNow = res.raw ? DRX.listNodes(res.raw) : null, sc = null;
+            let stS = { wheels: { ...r.expWheels }, contrast: { slope: r.num.slope, offset: r.num.offset, power: r.num.power }, dark: r.dark };
+            for (let round = 0; round < 5; round++) {
+              sc = await measureGraded(c, t, settings, fpsA, nodesNow);
+              if (!sc || round === 4) break;
+              stS.sc = sc;
+              const adj = scopeAdjust(stS, r.scopeWant, mode);
+              if (!adj.changed) break;
+              const wheelsChanged = ['offset', 'gain', 'gamma'].some((k2) => Math.abs(adj.wheels[k2] - stS.wheels[k2]) > 1e-6);
+              if (wheelsChanged) {
+                const pr = await patchClipGrade(c, t, [DRX.expWheelEdit(label(settings, 'exp'), adj.wheels, hlVal, settings.sliderCalib)], fpsA);
+                if (!pr.ok) { notes.push(`Scope-Korrektur nicht gesetzt (${pr.reason})`); break; }
+                nodesNow = pr.raw ? DRX.listNodes(pr.raw) : nodesNow;
+              }
+              const conChanged = ['slope', 'offset', 'power'].some((k2) => Math.abs(adj.contrast[k2] - stS.contrast[k2]) > 1e-6);
+              if (conChanged) {
+                const f6 = (v) => (Math.abs(v) < 5e-7 ? 0 : v).toFixed(6), tri6 = (v) => `${f6(v)} ${f6(v)} ${f6(v)}`;
+                r.cdl.contrast = { Slope: tri6(adj.contrast.slope), Offset: tri6(adj.contrast.offset), Power: tri6(adj.contrast.power), Saturation: '1' };
+                await R.setCDL(t.item, nodeIdx(t, settings, 'contrast'), r.cdl.contrast);
+              }
+              if (adj.learned && Math.abs(Math.log(adj.r)) > 0.1) {
+                // Offset wirkt anders als angenommen → ab sofort umrechnen (auch für die nächsten Clips) und merken
+                const k0 = (settings.sliderCalib && settings.sliderCalib.offsetPerStored) || DRX.OFFSET_SIGNAL_PER_STORED;
+                settings.sliderCalib = { ...(settings.sliderCalib || {}), offsetPerStored: +(k0 * adj.r).toFixed(5), learnedAt: new Date().toISOString() };
+                learnedCalib = settings.sliderCalib;
+                // gleicher gespeicherter Wert wie bisher: Modell-Offset × r (Wirkung bleibt), danach r = 1
+                adj.wheels = { ...adj.wheels, offset: adj.wheels.offset * adj.r };
+                stS.wheels = { ...stS.wheels, offset: stS.wheels.offset * adj.r };
+                adj.r = 1;
+              }
+              notes.push(adj.note);
+              stS = { prev: { sc, wheels: stS.wheels }, wheels: adj.wheels, contrast: adj.contrast, dark: r.dark, r: adj.r };
+            }
+            st.slider.exp = stS.wheels;
+            if (sc) st.scope = { black: +sc.p02.toFixed(3), mid: +sc.subj.toFixed(3), white: +(sc.subjHi ?? sc.p99).toFixed(3), top: +sc.p99.toFixed(3), want: r.scopeWant };
+          }
+          if (!sameExp && (r.dark || st.scope)) {
+            const ui = DRX.expWheelUi(st.slider.exp, settings.sliderCalib);
             notes.push(`EXP-Wheels: Offset ${ui.offset.toFixed(2)}, Gain ${ui.gain.toFixed(2)}, Gamma ${ui.gamma.toFixed(3)} (Y=R=G=B)`);
           }
+
           if (edits.some((e) => e.type === DRX.CT.MOTION)) {
             st.nrApplied = true;
             notes.push(`Temporal NR gesetzt: ${noiseFlag.rec.frames} Frames, Luma ${noiseFlag.rec.luma}, Chroma ${noiseFlag.rec.chroma}${nrCorr ? ' (Mo.Est. aus NR-Vorlage)' : ' – Mo.Est. Type von Hand auf Better'}`);
@@ -776,6 +861,7 @@ async function applyCorrections(opts = {}) {
   } finally {
     await back();
   }
+  if (learnedCalib) store.saveSettings({ sliderCalib: learnedCalib });
   save(c, state);
   progress({ phase: 'idle' });
   const data = await scan();
@@ -1101,7 +1187,7 @@ async function resetClip(id) {
     if (sliderActive(st0) && !t.info.compact) {
       const fps = parseFloat(await R.call(c.timeline, 'GetSetting', 'timelineFrameRate')) || 25;
       const r = await patchClipGrade(c, t, [DRX.expWheelEdit(label(settings, 'exp'), null, 0, settings.sliderCalib)], fps);
-      if (r.ok) st0.slider = { ...st0.slider, highlights: 0, exp: { offset: 0, gain: 1, gamma: 0 } };
+      if (r.ok) st0.slider = { ...st0.slider, highlights: 0, exp: { offset: 0, gain: 1, gamma: 0 }, base: null };
     }
     await R.tryCall(t.item, 'ClearClipColor');
   } finally {
@@ -1338,7 +1424,7 @@ const getSettings = () => store.loadSettings();
 const saveSettings = (patch) => store.saveSettings(patch);
 
 module.exports = {
-  PROXY_DIR, STILL_DIR, setProgressSink, cancel, frameToTc,
+  PROXY_DIR, STILL_DIR, setProgressSink, setImageDecoder, cancel, frameToTc,
   scan, prepareAnalysis, saveMeasurements, applyCorrections, applyLook, setAutoEnabled,
   createTemplate, applyTemplate, autoSetup, restoreOriginal, listGalleryStills, useGalleryStill, useTemplateFile, findTemplateInGallery, resetClip, setLocked, setCamera, forgetAnalysis,
   checkProject, fixProject, dumpCurrentClip, getSettings, saveSettings, testSliders,

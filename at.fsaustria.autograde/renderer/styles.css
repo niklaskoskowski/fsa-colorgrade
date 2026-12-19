@@ -222,3 +222,6 @@ textarea { width: 100%; background: #101012; border: 1px solid var(--line); bord
 .checklist div { display: grid; grid-template-columns: 18px minmax(0, 1fr); gap: 6px; }
 .checklist .bad { color: #ff9b94; }
 .checklist small { color: var(--muted); overflow-wrap: anywhere; }
+.scope { margin-top: 3px; font-size: 11px; color: var(--muted); font-variant-numeric: tabular-nums; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.scope b { color: var(--text); font-weight: 600; }
+.scope u { text-decoration: none; opacity: .75; }

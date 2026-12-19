@@ -93,18 +93,26 @@ Format und Parameter-IDs: Reverse-Engineering von [davinci-resolve-mcp](https://
 
 *Diagnose → Update* (oder das orange **⬆ Update** oben) holt den neuesten Stand von `main` direkt aus GitHub und installiert ihn in den Plugin-Ordner; danach Plugin-Fenster neu öffnen. `setup.sh` übergibt den Plugin-Ordner dafür dem Benutzer – bestehende Installationen **einmal** neu mit `./setup.sh` installieren. Im Entwicklermodus (`--link`) stattdessen `git pull`.
 
-## Ganz dunkle Szenen (Felix)
+## Ganz dunkle Szenen
 
-Liegt das Motiv mindestens eine Blende unter dem Ziel und bleiben auch die Lichter dunkel, zieht AutoGrade **nicht** die Schatten (Lift) hoch, sondern arbeitet im EXP-Node wie Felix:
-1. **Offset** – Schwarz auf den Schwarzpunkt,
-2. **Gain** – Weiß nach oben (Mitten höchstens bis zum Ziel),
-3. **Highlights** – Spitzen zurückholen,
+Liegt das Motiv mindestens eine Blende unter dem Ziel (Lichtquellen wie Lampen, LEDs, Beamer zählen nicht), zieht AutoGrade **nicht** die Schatten (Lift) hoch, sondern arbeitet im EXP-Node in dieser Reihenfolge:
+1. **Offset** – Schwarz exakt auf den Schwarzpunkt,
+2. **Gain** – trägt die Mitten (kann bei sehr dunklem Material deutlich über 2 liegen),
+3. **Highlights** – was der Gain ins Clipping schiebt (große helle Flächen, nicht einzelne Lichtpunkte),
 4. **Gain** nachziehen,
-5. **Gamma** – Mitten dezent anheben (max. 0.05, „Voll“ 0.08).
+5. **Gamma** – Mitten dezent (max. 0.05, „Voll“ 0.08).
 
-CONTRAST bleibt dann neutral. Abschaltbar unter *Einstellungen → Tonwerte*.
+Warum Gain statt Offset: In DaVinci Intermediate liegen sehr dunkle Werte im linearen Fuß der Kurve. Ein Offset hebt dort das Schwarz relativ viel stärker als die Mitten – das Bild wird milchig. Gain skaliert ab 0 und lässt das Schwarz unten.
 
-Im Regler-Modus steht EXP als echte Wheel-Werte im Panel: Offset R=G=B, **Gain und Gamma mit allen 4 Werten gleich (Y R G B)** – wie mit dem Master-Rad, unabhängig von Lum Mix. Lift bleibt neutral. (Die API-CDL landet dagegen nur in R/G/B.) Der Selbsttest prüft, dass Gain 1.20 auch ×1.20 wirkt, und kalibriert das Offset-Rad.
+Im Regler-Modus steht EXP als echte Wheel-Werte im Panel: Offset R=G=B, **Gain und Gamma mit allen 4 Werten gleich (Y R G B)** – wie mit dem Master-Rad, unabhängig von Lum Mix. Lift bleibt neutral. Abschaltbar unter *Einstellungen → Tonwerte*.
+
+## Scopes prüfen
+
+Nach dem Schreiben misst AutoGrade das **fertige Bild** – ein Still inklusive Post-Clip, so wie die Scopes es zeigen (Nodes nach SAT, z. B. LOOK, kurz aus) – und führt nach, bis Schwarz und Mitten stimmen (bis zu 4 Runden):
+- Belichtung: normale Szene über den EXP-Offset, dunkle Szene über den EXP-Gain,
+- Schwarz: dunkle Szene über den EXP-Offset, sonst über CONTRAST (Kontrast um das Motiv).
+
+Dabei lernt AutoGrade, wie stark das Offset-Rad in eurem Resolve wirklich wirkt, und rechnet ab dann damit (auch für die folgenden Clips). Die gemessenen Werte stehen pro Clip in der Liste („Scopes: Schwarz · Mitte · Weiß“). Kostet pro Clip ein paar Stills und Grade-Exporte.
 
 ## Sättigung
 

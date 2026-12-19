@@ -52,7 +52,8 @@
           <div class="step-body">
             <h2>Analysieren &amp; korrigieren</h2>
             <p class="what">Misst jeden Clip und schreibt <code>EXP</code>, <code>BAL</code>, <code>CONTRAST</code>, <code>SAT</code>.
-              Überstrahlte Lichter rollt EXP weich ab. Passt der CST sichtbar nicht, kommt der Clip in die Gruppe Rec.709 und wird neu gemessen.</p>
+              Danach werden die <b>Scopes geprüft</b>: das fertige Bild wird gemessen und EXP nachgeführt, bis Schwarz und Mitten stimmen.
+              Passt der CST sichtbar nicht, kommt der Clip in die Gruppe Rec.709 und wird neu gemessen.</p>
             <p class="state" id="state2">–</p>
             <div class="btn-group">
               <button id="btnAnalyzeNew" class="primary">Neue Clips analysieren <span id="cntPending" class="badge">0</span></button>
@@ -258,6 +259,7 @@
             <input data-key="blackTarget" type="number" min="0" max="0.1" step="0.005"></label>
           <label class="row">Lichter: Weißpunkt
             <input data-key="highlightTarget" type="number" min="0.8" max="1" step="0.01"></label>
+          <label class="row check"><input data-key="scopeCheck" type="checkbox"> Scopes prüfen: fertiges Bild messen und EXP nachführen</label>
           <label class="row check"><input data-key="darkSceneWheels" type="checkbox"> Dunkle Szenen: Offset → Gain → Highlights → Gamma im EXP (kein Lift)</label>
           <label class="row">Toleranz ohne Korrektur (Blenden)
             <input data-key="deadbandStops" type="number" min="0" max="1" step="0.05"></label>

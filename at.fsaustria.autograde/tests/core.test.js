@@ -76,7 +76,13 @@ t('Konservativ begrenzt stärker als voll', () => {
   const agg = A.aggregateClip([0, 5, 10].map((f) => ({ frame: f, m })), DEFAULT_SETTINGS);
   const k = computeCorrections([{ id: 'a', camera: 'x', m: agg }], { ...DEFAULT_SETTINGS, strength: 1 }).get('a');
   const v = computeCorrections([{ id: 'a', camera: 'x', m: agg }], { ...DEFAULT_SETTINGS, strength: 1, mode: 'voll' }).get('a');
-  assert(k.exposureStops <= 1.0001 && v.exposureStops > k.exposureStops, `${k.exposureStops} / ${v.exposureStops}`);
+  // sehr dunkel → Dunkel-Modus: konservativ bis 2.5 EV, voll mehr
+  assert(k.dark && k.exposureStops <= 2.7 && v.exposureStops > k.exposureStops, `${k.exposureStops} / ${v.exposureStops}`);
+  // normal belichtet, nur etwas dunkel → konservativ höchstens 1 EV
+  const m2 = A.analyzeFrame(makeFrame(W, H, 0.22, [1, 1, 1]), W, H, []);
+  const agg2 = A.aggregateClip([0, 5, 10].map((f) => ({ frame: f, m: m2 })), DEFAULT_SETTINGS);
+  const k2 = computeCorrections([{ id: 'a', camera: 'x', m: agg2 }], { ...DEFAULT_SETTINGS, strength: 1, darkSceneWheels: false }).get('a');
+  assert(k2.exposureStops <= 1.0001, `${k2.exposureStops}`);
 });
 
 t('Lichtsprung (draußen → drinnen) wird als dynamisch markiert', () => {
@@ -346,8 +352,8 @@ t('Standbilder werden erkannt', () => {
   assert(!isStillImage('C0001.MP4') && !isStillImage('A001.R3D'));
 });
 
-t('Dunkle Szene (Felix): Offset → Gain → Highlights → Gain → Gamma, kein Lift', () => {
-  const { expMap } = require('../lib/correction');
+t('Dunkle Szene: Offset setzt das Schwarz, Gain trägt die Mitten, Highlights, Gamma leicht – kein Lift', () => {
+  const { applyToDI } = require('../lib/correction');
   const W = 160, H = 90;
   const run = (fn, extra = {}) => {
     const d = new Uint8ClampedArray(W * H * 4);
@@ -358,25 +364,60 @@ t('Dunkle Szene (Felix): Offset → Gain → Highlights → Gain → Gamma, kein
     const agg = A.aggregateClip([0, 5, 10].map((f) => ({ frame: f, m: A.analyzeFrame(d, W, H, []) })), DEFAULT_SETTINGS);
     return { agg, c: computeCorrections([{ id: 'a', camera: 'x', m: agg }], { ...DEFAULT_SETTINGS, wbMode: 'neutral', ...extra }).get('a') };
   };
-  // Nachtszene: tiefe Schatten, Motiv ~0.12, ein paar helle Lichter
-  const night = (u, v) => (v < 0.08 && u > 0.8 ? 0.62 : 0.01 + 0.25 * u * (1 - 0.6 * v));
-  const { agg, c } = run(night);
-  assert(c.dark, 'als dunkle Szene erkannt');
+  // Event-Saal: Publikum im Dunkeln, Beamer-Leinwand, Lichterkette (kleine geclippte Punkte)
+  const hall = (u, v) => ((((u * 37 + v * 53) * 97) % 1) < 0.006 ? 1 : v < 0.35 && u > 0.3 && u < 0.7 ? 0.5 : 0.015 + 0.11 * (1 - v) * (0.4 + u * 0.6));
+  const { agg, c } = run(hall);
+  assert(c.dark, 'als dunkle Szene erkannt (Lichtquellen zählen nicht)');
   const w = c.expWheels;
-  assert(w.offset > 0 && w.gain > 1 && w.gamma >= 0 && w.gamma <= 0.05 / 4 + 1e-9, JSON.stringify(w));
-  assert.strictEqual(c.cdl.contrast.Slope, '1.000000 1.000000 1.000000', 'CONTRAST bleibt neutral');
-  assert.strictEqual(c.cdl.contrast.Offset, '0.000000 0.000000 0.000000');
-  const di = (d) => CM.diEncode(CM.displayToScene(d)), disp = (x) => CM.sceneToDisplay(CM.diDecode(x));
-  const e = { gain: w.gain, offset: w.offset, gamma: w.gamma };
-  const mid0 = agg.subj, mid1 = disp(expMap(di(mid0), e));
-  const blk1 = disp(expMap(di(Math.max(agg.p02, 0.005)), e));
-  assert(mid1 > mid0 * 1.5, `Mitten heller: ${mid0} → ${mid1}`);
-  assert(blk1 < 0.07, `Schwarz nicht hochgezogen: ${blk1}`);
-  // gleiche Szene in normaler Helligkeit → kein Dunkel-Modus, EXP nur Offset
+  assert(Math.abs(w.offset) < 0.05 && w.gain > 2 && w.gamma > 0 && w.gamma <= 0.05 / 4 + 1e-9, JSON.stringify(w));
+  assert(c.highlights && c.highlights.slider < 0, 'Leinwand wird vom Gain hochgeschoben → Highlights');
+  // ohne Leinwand: nur Lichtpunkte → keine Highlights
+  const dots = run((u, v) => ((((u * 37 + v * 53) * 97) % 1) < 0.006 ? 1 : 0.015 + 0.11 * (1 - v) * (0.4 + u * 0.6))).c;
+  assert(dots.dark && (!dots.highlights || dots.highlights.slider === 0), `Lichtpunkte allein: ${JSON.stringify(dots.highlights)}`);
+  const di = (d) => CM.diEncode(CM.displayToScene(d)), disp = (x) => CM.sceneToDisplay(Math.max(CM.diDecode(x), 0));
+  const out = (d) => disp(applyToDI([di(d), di(d), di(d)], c)[1]);
+  const mid1 = out(agg.subj), blk1 = out(Math.max(agg.p02, 0.005));
+  assert(mid1 > agg.subj * 2.5, `Mitten deutlich heller: ${agg.subj.toFixed(3)} → ${mid1.toFixed(3)}`);
+  assert(blk1 < 0.06, `Schwarz nicht milchig: ${blk1.toFixed(3)}`);
+  // normal belichtete Szene → kein Dunkel-Modus, EXP nur Offset
   const day = run((u, v) => 0.08 + 0.75 * u * (1 - 0.3 * v)).c;
   assert(!day.dark && day.expWheels.gain === 1 && day.expWheels.gamma === 0);
-  // abschaltbar
-  assert(!run(night, { darkSceneWheels: false }).c.dark);
+  assert(!run(hall, { darkSceneWheels: false }).c.dark, 'abschaltbar');
+});
+
+t('Scope-Prüfung: normale Szene lernt den echten Offset, dunkle Szene trifft per Gain', () => {
+  const { scopeAdjust, MODES } = require('../lib/correction');
+  const di = (d) => CM.diEncode(CM.displayToScene(d)), disp = (x) => CM.sceneToDisplay(Math.max(CM.diDecode(x), 0));
+  const TRUE_R = 0.4; // Resolve: Offset wirkt nur 40 % so stark wie angenommen
+  const loop = (base, want, dark, wheels) => {
+    const measure = (wh, con) => {
+      const f = (x) => con.slope * (wh.gain * x + wh.offset * TRUE_R) + con.offset;
+      return { subj: disp(f(base.mid)), p02: disp(f(base.black)) };
+    };
+    let st = { wheels, contrast: { slope: 1, offset: 0, power: 1 }, dark };
+    st.sc = measure(st.wheels, st.contrast);
+    let r = null;
+    for (let i = 0; i < 5; i++) {
+      const a = scopeAdjust(st, want, MODES.konservativ);
+      if (!a.changed) break;
+      st = { prev: { sc: st.sc, wheels: st.wheels }, wheels: a.wheels, contrast: a.contrast, r: a.r, dark };
+      st.sc = measure(st.wheels, st.contrast);
+      if (a.learned) r = a.r;
+    }
+    return { sc: st.sc, r, wheels: st.wheels };
+  };
+  const off = (sc, want) => Math.abs(Math.log2(CM.displayToScene(sc.subj) / CM.displayToScene(want.mid)));
+  // normal, etwas zu dunkel: Offset, Wirkung wird gelernt
+  const wantN = { mid: 0.38, black: 0.035 };
+  const n = loop({ mid: di(0.2), black: di(0.03) }, wantN, false, { offset: 0.04, gain: 1, gamma: 0 });
+  assert(n.r != null && Math.abs(n.r - TRUE_R) < 0.12, `gelernt: ${n.r}`);
+  assert(off(n.sc, wantN) < 0.3 && n.sc.p02 < 0.06, JSON.stringify(n.sc));
+  // sehr dunkel (Fuß der Kurve): Gain trägt, Offset setzt nur das Schwarz
+  const wantD = { mid: 0.3, black: 0.035 };
+  const d = loop({ mid: di(0.05), black: di(0.012) }, wantD, true, { offset: 0, gain: 2, gamma: 0 });
+  assert(off(d.sc, wantD) < 0.3, `Mitten: ${JSON.stringify(d.sc)}`);
+  assert(Math.abs(d.sc.p02 - wantD.black) < 0.015, `Schwarz: ${d.sc.p02}`);
+  assert(d.wheels.gain > 2, `Gain trägt: ${JSON.stringify(d.wheels)}`);
 });
 
 console.log(`\n${passed} Tests bestanden.`);

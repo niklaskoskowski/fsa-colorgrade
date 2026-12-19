@@ -2,7 +2,7 @@
  * AutoGrade – DaVinci Resolve Studio Workflow Integration Plugin (Electron Main-Prozess)
  */
 'use strict';
-const { app, BrowserWindow, ipcMain, protocol, dialog } = require('electron');
+const { app, BrowserWindow, ipcMain, protocol, dialog, nativeImage } = require('electron');
 const fs = require('fs');
 const path = require('path');
 const R = require('./lib/resolve');
@@ -84,7 +84,21 @@ function handle(name, fn, { serial = true } = {}) {
   });
 }
 
+/** PNG → RGBA (für die Scope-Messung im Main-Prozess). nativeImage liefert BGRA. */
+function decodePng(file) {
+  let img = nativeImage.createFromPath(file);
+  if (img.isEmpty()) return null;
+  const { width } = img.getSize();
+  if (width > 640) img = img.resize({ width: 640, quality: 'good' });
+  const { width: w, height: h } = img.getSize();
+  const bgra = img.toBitmap();
+  const data = new Uint8ClampedArray(w * h * 4);
+  for (let i = 0; i < data.length; i += 4) { data[i] = bgra[i + 2]; data[i + 1] = bgra[i + 1]; data[i + 2] = bgra[i]; data[i + 3] = 255; }
+  return { data, w, h };
+}
+
 function registerIpc() {
+  service.setImageDecoder(decodePng);
   handle('connect', async () => {
     await R.init(PLUGIN_DIR, PLUGIN_ID);
     return true;

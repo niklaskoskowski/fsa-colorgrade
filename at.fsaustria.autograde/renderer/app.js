@@ -147,6 +147,8 @@ function renderGuide(d) {
     el.classList.toggle('active', i === active);
   });
   $('#btnSetup').className = active === 0 ? 'primary' : 'ghost';
+  $('#btnSetup').textContent = groupsMode && setupDone ? 'Alles erneut prüfen' : 'Auto-Setup starten';
+  $('#btnSetup').title = 'Prüft Projektwerte, alle Color Groups, Pre-/Post-Clip und den Node-Baum erneut und ergänzt, was fehlt. Eingerichtete Gruppen-Nodes bleiben unverändert.';
   $('#btnAnalyzeNew').className = active === 1 || pending ? 'primary' : 'ghost';
 }
 
@@ -190,6 +192,9 @@ function renderList() {
     const m = it.m, c = it.corr;
     const skin = m && m.skin ? `${m.skin.angle.toFixed(0)}°` : '–';
     const notes = [c?.notes?.join(' · '), m && !m.ok ? m.reason : ''].filter(Boolean).join(' · ');
+    const pct = (v) => `${Math.round(v * 100)} %`;
+    const sc = it.scope;
+    const scope = sc ? `<div class="scope" title="Gemessen am fertigen Bild (wie die Scopes): Schwarz = 2. Perzentil, Mitte = Motiv, Weiß = hellste Motivteile ohne Lichtquellen. Ziel Mitte ${pct(sc.want.mid)}, Schwarz ${pct(sc.want.black)}.">Scopes: Schwarz <b>${pct(sc.black)}</b> · Mitte <b>${pct(sc.mid)}</b> <u>Ziel ${pct(sc.want.mid)}</u> · Weiß <b>${pct(sc.white)}</b></div>` : '';
     const flags = (it.flags || []).map((f) => `<span class="flag ${f.level}" title="${esc(f.text)}"><i class="f-${f.code}"></i><span>${esc(f.level === 'problem' ? f.text : FLAG_LABEL[f.code] || f.text)}</span></span>`).join('');
     return `<div class="row-clip ${app.selected === it.id ? 'sel' : ''}" data-id="${esc(it.id)}">
       <div class="thumb" style="${it.thumb ? `background-image:url('${it.thumb}')` : ''}"><span>V${it.track}</span></div>
@@ -197,6 +202,7 @@ function renderList() {
         <div class="name" title="${esc(it.fileName)}">${esc(it.name)}</div>
         <div class="sub"><select data-act="camera" title="Kamera / Eingangsfarbraum">${profileOptions(it)}</select></div>
         ${flags ? `<div class="flags">${flags}</div>` : ''}
+        ${scope}
         ${notes ? `<div class="notes" title="${esc(notes)}">${esc(notes)}</div>` : ''}
       </div>
       <div class="num tonal">${c && c.contrast != null ? `
@@ -602,7 +608,7 @@ function bind() {
     const v = el.type === 'checkbox' ? el.checked : Number(el.value);
     if (el.type !== 'checkbox' && !Number.isFinite(v)) return;
     const recompute = ['exposureTarget', 'blackTarget', 'highlightTarget', 'deadbandStops', 'wbNeutralBlend', 'skinWeight', 'satMatch', 'satTarget',
-      'highlightRolloff', 'highlightsMax', 'darkSceneWheels', 'cstNeonFrac', 'cstColorClipFrac', 'cstCastLog2', 'noiseLuma', 'noiseChroma', 'cstFallback'].includes(el.dataset.key);
+      'highlightRolloff', 'highlightsMax', 'darkSceneWheels', 'scopeCheck', 'cstNeonFrac', 'cstColorClipFrac', 'cstCastLog2', 'noiseLuma', 'noiseChroma', 'cstFallback'].includes(el.dataset.key);
     saveSettings({ [el.dataset.key]: v }, recompute);
   }));
   $('#btnProfilesSave').addEventListener('click', async () => {
