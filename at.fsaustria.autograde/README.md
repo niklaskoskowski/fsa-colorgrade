@@ -105,7 +105,9 @@ Motiv wirklich dunkel (unter 15 %, Lichtquellen wie Lampen, LEDs, Beamer zählen
 
 ## Ausgabe
 
-*Einstellungen → Farb-Pipeline → Ausgabe*: **Rec.709 · Gamma 2.4** (Standard), **Rec.709 · Gamma 2.2** (Web/LCD), **DCI-P3 · Gamma 2.6** (Kino, DCI-Weiß per Bradford angepasst – Grau bleibt neutral). Umschalten tauscht den Post-Clip aller Gruppen, die AutoGrade befüllt hat; eigene CSTs bleiben. Bei RCM wird der Projekt-Ausgabefarbraum gesetzt und zurückgelesen. Messmodell und Scope-Ziele folgen der Ausgabe.
+*Einstellungen → Farb-Pipeline → Ausgabe*: **Rec.709 · Gamma 2.4** (Standard), **Rec.709 · Gamma 2.2** (Web/LCD), **DCI-P3 · Gamma 2.6** (Kino, DCI-Weiß per Bradford angepasst – Grau bleibt neutral). Umschalten tauscht den Post-Clip aller Gruppen, die AutoGrade befüllt hat; eigene CSTs bleiben.
+
+**Sättigung in den Lichtern komprimieren** (Schalter unter der Ausgabe, **standardmäßig aus**): läuft ein Farbkanal im Post-Clip über das Knie (Standard 0.8, linear), wird die Sättigung dieses Pixels weich zurückgenommen – wie Gamut-Mapping im Resolve-CST bzw. Lum vs Sat am Clipping-Rand. Helligkeit und Farbton bleiben, unter dem Knie ändert sich kein Pixel. Hilft bei hellem Himmel am Horizont, Neon-Westen, Scheinwerfern und clippenden Hautlichtern (die sonst nach Orange kippen). Wirkt nur auf Post-Clips von AutoGrade; wer einen eigenen CST nutzt, schaltet dort Gamut-Mapping ein. Bei RCM wird der Projekt-Ausgabefarbraum gesetzt und zurückgelesen. Messmodell und Scope-Ziele folgen der Ausgabe.
 
 ## Scopes prüfen
 

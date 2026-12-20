@@ -1095,6 +1095,13 @@ async function applyTemplate(ids, force) {
  * Setzt eine Transformation auf Node 1 eines Gruppen-Graphen: zuerst als DCTL (exakt), sonst als 3D-LUT.
  * Fasst Nodes nicht an, die schon etwas Fremdes enthalten (z. B. einen echten CST-Effekt).
  */
+/** CST-Dateien neu schreiben, wenn sich der Inhalt geändert hat (nach Updates rechnet Resolve sonst mit der alten Datei). */
+function writeIfChanged(file, text) {
+  try { if (fs.readFileSync(file, 'utf8') === text) return false; } catch (_) { /* neu */ }
+  fs.writeFileSync(file, text);
+  return true;
+}
+
 async function fillGroupGraph(graph, dir, dctlName, dctlText, cubeName, cubeText, replace) {
   if (!graph) return 'kein Graph';
   const n = (await R.tryCall(graph, 'GetNumNodes')) || 0;
@@ -1107,10 +1114,9 @@ async function fillGroupGraph(graph, dir, dctlName, dctlText, cubeName, cubeText
   const stale = ours && replace && replace.test(curLut) && base(curLut) !== base(dctlName);
   if (ours && !stale) return /\.dctl$/i.test(curLut) ? 'DCTL' : '3D-LUT';
   if (!stale && (n > 1 || curLut || tools.length)) return 'vorhanden (nicht verändert)';
-  if (n > 1 || curLut || tools.length) return 'vorhanden (nicht verändert)';
   const tryFile = async (name, text) => {
     const file = path.join(dir, name);
-    if (!fs.existsSync(file)) fs.writeFileSync(file, text());
+    writeIfChanged(file, text());
     return file;
   };
   const check = async () => { const l = String((await R.tryCall(graph, 'GetLUT', 1)) || ''); return /AutoGrade_/.test(l) && base(l) === base(dctlName); };
@@ -1125,9 +1131,15 @@ async function fillGroupGraph(graph, dir, dctlName, dctlText, cubeName, cubeText
  * Ausgabe-Farbraum umschalten (Rec.709 2.4 / 2.2, DCI-P3): Post-Clip aller Gruppen, die AutoGrade befüllt hat,
  * bekommt die neue Transformation; fremde/handgebaute CSTs bleiben. Bei RCM: Projekt-Ausgabefarbraum.
  */
-async function applyOutput(output) {
+/** Knie der Sättigungskompression im Post-Clip, oder null wenn aus (Standard). */
+const satKneeOf = (settings) => (settings.highlightSatCompression ? (Number.isFinite(settings.highlightSatKnee) ? settings.highlightSatKnee : 0.8) : null);
+
+async function applyOutput(output, opts = {}) {
   if (!CST.OUTPUTS[output]) throw new Error(`Unbekannte Ausgabe: ${output}`);
-  store.saveSettings({ outputTransform: output });
+  const patch = { outputTransform: output };
+  if (typeof opts.satCompression === 'boolean') patch.highlightSatCompression = opts.satCompression;
+  if (Number.isFinite(opts.satKnee)) patch.highlightSatKnee = Math.min(0.95, Math.max(0.5, opts.satKnee));
+  store.saveSettings(patch);
   const { c, settings } = await load();
   const o = CST.outputOf(output);
   const report = [];
@@ -1137,22 +1149,23 @@ async function applyOutput(output) {
     return { output, rcm: { want: o.rcm, have, ok: String(have) === o.rcm }, groups: report };
   }
   const dir = path.join(settings.lutDir, 'CST');
+  const sk = satKneeOf(settings);
   try { store.ensureDir(dir); } catch (e) { throw new Error(`LUT-Ordner nicht beschreibbar (${dir}). setup.sh ausführen. ${e.message}`); }
-  const f = path.join(dir, CST.files.out('dctl', output));
-  if (!fs.existsSync(f)) fs.writeFileSync(f, CST.build.outDctl(output));
+  const f = path.join(dir, CST.files.out('dctl', output, sk));
+  writeIfChanged(f, CST.build.outDctl(output, sk));
   await R.tryCall(c.project, 'RefreshLUTList');
   const back = await R.switchPage('color');
   try {
     for (const [name, g] of await groupMap(c.project)) {
-      const post = await fillGroupGraph(await R.tryCall(g, 'GetPostClipNodeGraph'), dir, CST.files.out('dctl', output), () => CST.build.outDctl(output),
-        CST.files.out('cube', output), () => CST.build.outCube(output), /AutoGrade_DWG_to_/);
+      const post = await fillGroupGraph(await R.tryCall(g, 'GetPostClipNodeGraph'), dir, CST.files.out('dctl', output, sk), () => CST.build.outDctl(output, sk),
+        CST.files.out('cube', output, sk), () => CST.build.outCube(output, sk), /AutoGrade_DWG_to_/);
       report.push({ name: (await R.tryCall(g, 'GetName')) || name, post });
     }
   } finally {
     await back();
   }
   // Messungen bleiben gültig (szenenbezogen); die Scope-Prüfung misst beim nächsten Anwenden die neue Ausgabe
-  return { output, groups: report };
+  return { output, satKnee: sk, groups: report };
 }
 
 /**
@@ -1175,11 +1188,12 @@ async function autoSetup() {
   for (const name of wanted) {
     if (!CST.supports(name)) continue;
     const f = path.join(dir, CST.files.cam(name, 'dctl'));
-    if (!fs.existsSync(f)) fs.writeFileSync(f, CST.build.camDctl(name));
+    writeIfChanged(f, CST.build.camDctl(name));
   }
   const out = settings.outputTransform;
-  const outF = path.join(dir, CST.files.out('dctl', out));
-  if (!fs.existsSync(outF)) fs.writeFileSync(outF, CST.build.outDctl(out));
+  const sk = satKneeOf(settings);
+  const outF = path.join(dir, CST.files.out('dctl', out, sk));
+  writeIfChanged(outF, CST.build.outDctl(out, sk));
   await R.tryCall(c.project, 'RefreshLUTList');
 
   const back = await R.switchPage('color');
@@ -1197,8 +1211,8 @@ async function autoSetup() {
         ? await fillGroupGraph(await R.tryCall(g, 'GetPreClipNodeGraph'), dir, CST.files.cam(name, 'dctl'), () => CST.build.camDctl(name),
           CST.files.cam(name, 'cube'), () => CST.build.camCube(name))
         : 'keine Formel hinterlegt – CST von Hand';
-      const post = await fillGroupGraph(await R.tryCall(g, 'GetPostClipNodeGraph'), dir, CST.files.out('dctl', out), () => CST.build.outDctl(out),
-        CST.files.out('cube', out), () => CST.build.outCube(out), /AutoGrade_DWG_to_/);
+      const post = await fillGroupGraph(await R.tryCall(g, 'GetPostClipNodeGraph'), dir, CST.files.out('dctl', out, sk), () => CST.build.outDctl(out, sk),
+        CST.files.out('cube', out, sk), () => CST.build.outCube(out, sk), /AutoGrade_DWG_to_/);
       report.push({ name, created, pre, post });
     }
   } finally {

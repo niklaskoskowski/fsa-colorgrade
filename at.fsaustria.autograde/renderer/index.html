@@ -185,6 +185,12 @@
             <button data-v="rec709_22">Rec.709 · Gamma 2.2</button>
             <button data-v="p3dci">DCI-P3 · Gamma 2.6</button>
           </div>
+          <label class="row check"><input id="chkSatComp" type="checkbox"> Sättigung in den Lichtern komprimieren (wie CST-Gamut-Mapping)</label>
+          <label class="row">ab Kanalwert (Knie, linear)
+            <input id="numSatKnee" type="number" min="0.5" max="0.95" step="0.05"></label>
+          <p class="muted small">Aus = Standard. An: helle, übersättigte Farben (Himmel am Horizont, Neon-Westen, Scheinwerfer, clippende Hautlichter)
+            verlieren weich etwas Sättigung statt hart in einem Kanal abzuschneiden. Helligkeit und Farbton bleiben, unter dem Knie ändert sich nichts.
+            Nur für Gruppen mit AutoGrade-Post-Clip; ein eigener CST bleibt (dort Gamut-Mapping im CST einschalten).</p>
           <p class="muted small">2.4 = Standard fürs Graden/Broadcast, 2.2 = Web/LCD, DCI-P3 = Kino (DCI-Weiß, Grau bleibt neutral).
             Umschalten tauscht den Post-Clip aller Gruppen, die AutoGrade befüllt hat – eigene CSTs bleiben. Bei RCM wird der Projekt-Ausgabefarbraum gesetzt.</p>
           <label class="row check"><input data-key="assignGroups" type="checkbox"> Clips automatisch in Gruppen einsortieren</label>

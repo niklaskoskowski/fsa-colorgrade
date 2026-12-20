@@ -154,20 +154,58 @@ const outMatrix = (o) => {
   return CM.mul3(CM.inv3(CM.rgbToXYZMatrix(tgt)), CM.mul3(cat, CM.rgbToXYZMatrix(CM.PRIMARIES.dwg)));
 };
 const DWG_Y = () => CM.DWG_LUMA;
+/** Luminanzgewichte im Ausgabe-Farbraum (Y-Zeile von dessen RGB→XYZ). */
+const outLuma = (o) => { const m = CM.rgbToXYZMatrix(GAMUTS[o.gamut]); return [m[3], m[4], m[5]]; };
+/** Knie der Sättigungskompression (0.5–0.95) oder null = aus. */
+const kneeOf = (satKnee) => (Number.isFinite(satKnee) && satKnee > 0 ? CM.clamp(satKnee, 0.5, 0.95) : null);
+
+/**
+ * Sättigungskompression in den Lichtern (optional, wie Gamut-Mapping im CST bzw. Lum vs Sat am Clipping-Rand):
+ * läuft ein Kanal (linear, nach dem Tonemapping) über das Knie, wird die Sättigung dieses Pixels weich Richtung
+ * seiner Luminanz zurückgenommen (tanh-Knie bis 1). Luminanz und Farbton bleiben; unter dem Knie ändert sich nichts.
+ */
+function satCompress(c, ly, knee) {
+  const y = ly[0] * c[0] + ly[1] * c[1] + ly[2] * c[2];
+  const mx = Math.max(c[0], c[1], c[2]);
+  let t = 1;
+  if (y >= 1) t = 0;
+  else if (mx > knee && mx > y) {
+    const sft = knee + (1 - knee) * Math.tanh((mx - knee) / (1 - knee));
+    t = Math.max(0, (sft - y) / (mx - y));
+  }
+  return t === 1 ? c : c.map((v) => y + (v - y) * t);
+}
 
 /** DWG/DI → Ausgabe (Display, 0..1) – gleiches Tonemapping wie die DCTL. output: Schlüssel aus OUTPUTS. */
-function diToDisplay(rgb, output = 'rec709_24') {
-  const o = outputOf(output), M = outMatrix(o);
+function diToDisplay(rgb, output = 'rec709_24', satKnee = null) {
+  const o = outputOf(output), M = outMatrix(o), knee = kneeOf(satKnee);
   const lin = rgb.map(CM.diDecode);
   const L = DWG_Y();
   const Y = Math.max(1e-6, L[0] * lin[0] + L[1] * lin[1] + L[2] * lin[2]);
   const k = CM.tonemap(Y) / Y;
-  return CM.apply3(M, lin).map((v) => Math.pow(CM.clamp(v * k, 0, 1), 1 / o.gamma));
+  let c = CM.apply3(M, lin).map((v) => v * k);
+  if (knee) c = satCompress(c, outLuma(o), knee);
+  return c.map((v) => Math.pow(CM.clamp(v, 0, 1), 1 / o.gamma));
 }
 
-function outDctl(output = 'rec709_24') {
-  const o = outputOf(output), M = outMatrix(o), L = DWG_Y();
-  return `// AutoGrade DWG>OUT – DaVinci Wide Gamut / DaVinci Intermediate -> ${o.label} (luminanzbasiertes Tonemapping)
+function outDctl(output = 'rec709_24', satKnee = null) {
+  const o = outputOf(output), M = outMatrix(o), L = DWG_Y(), knee = kneeOf(satKnee), ly = outLuma(o);
+  const sc = knee ? `
+    // Sättigungskompression in den Lichtern ab ${knee.toFixed(2)} (Luminanz und Farbton bleiben)
+    {
+        const float y = ${F(ly[0])} * R + ${F(ly[1])} * G + ${F(ly[2])} * B;
+        const float mx = _fmaxf(R, _fmaxf(G, B));
+        float t = 1.0f;
+        if (y >= 1.0f) t = 0.0f;
+        else if (mx > ${F(knee)} && mx > y) {
+            const float u = (mx - ${F(knee)}) / ${F(1 - knee)};
+            const float th = 1.0f - 2.0f / (_expf(2.0f * u) + 1.0f);
+            const float sft = ${F(knee)} + ${F(1 - knee)} * th;
+            t = _fmaxf(0.0f, (sft - y) / (mx - y));
+        }
+        R = y + (R - y) * t; G = y + (G - y) * t; B = y + (B - y) * t;
+    }` : '';
+  return `// AutoGrade DWG>OUT – DaVinci Wide Gamut / DaVinci Intermediate -> ${o.label} (luminanzbasiertes Tonemapping${knee ? `, Sättigungskompression ab ${knee.toFixed(2)}` : ''})
 __DEVICE__ float ag_lin(float y) { return y <= 0.02740668f ? y / 10.44426855f : _powf(2.0f, y / 0.07329248f - 7.0f) - 0.0075f; }
 __DEVICE__ float ag_out(float v) { return _powf(_fminf(_fmaxf(v, 0.0f), 1.0f), ${F(1 / o.gamma)}); }
 ${TRANSFORM}
@@ -178,10 +216,10 @@ ${TRANSFORM}
     const float Y = _fmaxf(${F(L[0])} * r + ${F(L[1])} * g + ${F(L[2])} * b, 0.000001f);
     const float x = Y * 0.6f;
     const float k = _fminf((x * (2.51f * x + 0.03f)) / (x * (2.43f * x + 0.59f) + 0.14f), 1.0f) / Y;
-    const float R = ${F(M[0])} * r + ${F(M[1])} * g + ${F(M[2])} * b;
-    const float G = ${F(M[3])} * r + ${F(M[4])} * g + ${F(M[5])} * b;
-    const float B = ${F(M[6])} * r + ${F(M[7])} * g + ${F(M[8])} * b;
-    return make_float3(ag_out(R * k), ag_out(G * k), ag_out(B * k));
+    float R = (${F(M[0])} * r + ${F(M[1])} * g + ${F(M[2])} * b) * k;
+    float G = (${F(M[3])} * r + ${F(M[4])} * g + ${F(M[5])} * b) * k;
+    float B = (${F(M[6])} * r + ${F(M[7])} * g + ${F(M[8])} * b) * k;${sc}
+    return make_float3(ag_out(R), ag_out(G), ag_out(B));
 }
 `;
 }
@@ -197,12 +235,12 @@ function cube(fn, title, size = 65) {
 
 const files = {
   cam: (group, ext) => `AutoGrade_CAM_${safe(lookup(group).key)}_to_DWG.${ext}`,
-  out: (ext, output = 'rec709_24') => `AutoGrade_DWG_to_${outputOf(output).file}.${ext}`,
+  out: (ext, output = 'rec709_24', satKnee = null) => `AutoGrade_DWG_to_${outputOf(output).file}${kneeOf(satKnee) ? `_SC${Math.round(kneeOf(satKnee) * 100)}` : ''}.${ext}`,
 };
 const build = {
   camDctl, outDctl,
   camCube: (group) => cube(camToDI(group), `AutoGrade CAM>DWG ${group}`),
-  outCube: (output = 'rec709_24') => cube((rgb) => diToDisplay(rgb, output), `AutoGrade DWG>OUT ${outputOf(output).label}`),
+  outCube: (output = 'rec709_24', satKnee = null) => cube((rgb) => diToDisplay(rgb, output, satKnee), `AutoGrade DWG>OUT ${outputOf(output).label}${kneeOf(satKnee) ? ' SC' : ''}`),
 };
 
-module.exports = { GROUP_CST, CURVES, GAMUTS, OUTPUTS, outputOf, supports, lookup, camToDI, diToDisplay, files, build };
+module.exports = { GROUP_CST, CURVES, GAMUTS, OUTPUTS, outputOf, kneeOf, satCompress, supports, lookup, camToDI, diToDisplay, files, build };

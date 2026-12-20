@@ -15,6 +15,9 @@ const DEFAULT_SETTINGS = {
   version: 4, // 3: neue Kameraprofile · 4: Blueprint (EXP linear, Pivot 0.336, Kontrast ohne Power)
   pipeline: 'groups', // 'groups' = Color Groups nach FSA-Doku · 'rcm' = Resolve Color Management
   outputTransform: 'rec709_24', // Post-Clip/RCM-Ausgabe: 'rec709_24' | 'rec709_22' | 'p3dci'
+  // Sättigungskompression in den Lichtern im Post-Clip (wie CST-Gamut-Mapping / Lum vs Sat am Clipping-Rand)
+  highlightSatCompression: false,
+  highlightSatKnee: 0.8,
   nodes: { exp: 'EXP', bal: 'BAL', contrast: 'CONTRAST', sat: 'SAT', look: 'LOOK', nr: 'NR' },
   contrastMode: 'pivot', // 'pivot' = Kontrast + Pivot (Blueprint) · 'fit' = zusätzlich Gamma (Power)
   contrastPivot: 0.336, // fester Pivot = 18 % Grau in DaVinci Intermediate

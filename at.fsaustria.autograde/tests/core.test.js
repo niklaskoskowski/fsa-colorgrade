@@ -455,4 +455,50 @@ t('Highlights: nach dem Kontrast gerechnet; „pinned“ nur bei echtem Sensor-C
   assert(+flat.cdl.contrast.Slope.split(' ')[0] > 1 && flat.highlights.slider <= free.highlights.slider, `${flat.contrast} / ${flat.highlights.slider} vs ${free.highlights.slider}`);
 });
 
+/** Post-Clip-DCTL nach JS übersetzen (für den Vergleich DCTL = Modell). */
+function dctlToJs(src) {
+  let js = src.replace(/\/\/[^\n]*/g, '')
+    .replace(/__DEVICE__ float3 transform\([^)]*\)/, 'function transform(p_R, p_G, p_B)')
+    .replace(/__DEVICE__ float (\w+)\(float (\w+)\)/g, 'function $1($2)')
+    .replace(/(\d)f\b/g, '$1')
+    .replace(/const float /g, 'const ').replace(/\bfloat /g, 'let ')
+    .replace(/_powf/g, 'Math.pow').replace(/_expf/g, 'Math.exp').replace(/_fmaxf/g, 'Math.max').replace(/_fminf/g, 'Math.min')
+    .replace(/make_float3\(([^;]*)\);/g, '[$1];');
+  return new Function(`${js}; return transform;`)();
+}
+
+t('Sättigungskompression im Post-Clip: aus = unverändert, an = nur über dem Knie, Luminanz bleibt, DCTL = Modell', () => {
+  const CST = require('../lib/cst');
+  const samples = [];
+  for (const di of [0.1, 0.3, 0.45, 0.55, 0.62, 0.7, 0.8]) for (const hue of [[1, 0.2, 0.2], [0.2, 0.3, 1], [0.3, 1, 0.4], [1, 0.7, 0.5], [1, 1, 1]]) samples.push(hue.map((h) => di * (0.75 + 0.25 * h)));
+  for (const out of Object.keys(CST.OUTPUTS)) {
+    for (const knee of [null, 0.8]) {
+      const fn = dctlToJs(CST.build.outDctl(out, knee));
+      for (const rgb of samples) {
+        const a = fn(...rgb), b = CST.diToDisplay(rgb, out, knee);
+        a.forEach((v, i) => assert(Math.abs(v - b[i]) < 1e-5, `${out} ${knee} ${rgb}: DCTL ${a} vs JS ${b}`));
+      }
+    }
+    // aus = identisch zum bisherigen Weg, an = nur Pixel mit einem Kanal über dem Knie
+    let touched = 0;
+    for (const rgb of samples) {
+      const off = CST.diToDisplay(rgb, out), on = CST.diToDisplay(rgb, out, 0.8);
+      const linMax = Math.max(...off.map((v) => Math.pow(v, CST.OUTPUTS[out].gamma)));
+      const diff = Math.max(...on.map((v, i) => Math.abs(v - off[i])));
+      if (linMax < 0.8 - 1e-6) assert(diff < 1e-9, `${out}: unter dem Knie verändert ${rgb}`);
+      if (diff > 1e-4) touched++;
+    }
+    assert(touched > 0, `${out}: Kompression greift`);
+  }
+  // Luminanz bleibt (linear, Rec.709), Kanal-Clipping sinkt
+  const bright = [0.62, 0.5, 0.85]; // helles, gesättigtes Blau
+  const lin = (d) => d.map((v) => Math.pow(v, 2.4));
+  const y = (c) => 0.2126 * c[0] + 0.7152 * c[1] + 0.0722 * c[2];
+  const off = CST.diToDisplay(bright, 'rec709_24'), on = CST.diToDisplay(bright, 'rec709_24', 0.8);
+  assert(Math.max(...off) >= 0.999 && Math.max(...on) < Math.max(...off), `Clipping ${off} → ${on}`);
+  assert(Math.abs(y(lin(on)) - Math.min(1, y(lin(CST.diToDisplay(bright, 'rec709_24', 0.8))))) < 1e-9);
+  assert.strictEqual(CST.files.out('dctl', 'rec709_24'), 'AutoGrade_DWG_to_Rec709_G24.dctl');
+  assert.strictEqual(CST.files.out('dctl', 'rec709_24', 0.8), 'AutoGrade_DWG_to_Rec709_G24_SC80.dctl');
+});
+
 console.log(`\n${passed} Tests bestanden.`);

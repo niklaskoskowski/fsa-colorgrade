@@ -547,5 +547,24 @@ R.renderProxy = async (_p, _t, o) => {
     console.log(`✓ Scopes geprüft (EXP doch im Log): trifft trotzdem (${err2.toFixed(2)} EV, ${grabs} Messungen)`);
     service.setImageDecoder(null);
   }
+  // ---------- Sättigungskompression im Post-Clip: Schalter, standardmäßig aus ----------
+  assert.strictEqual(store.loadSettings().highlightSatCompression, false, 'Standard: aus');
+  const ours = groups.filter((g) => /AutoGrade_DWG_to_/.test(g.post.luts[1] || ''));
+  const foreign = makeGroup('Eigener-CST'); foreign.post.luts[1] = '/Felix/CST_DWG_709.dctl'; groups.push(foreign);
+  let ao = await service.applyOutput('rec709_24', { satCompression: true, satKnee: 0.8 });
+  assert(ours.length > 3 && ours.every((g) => /AutoGrade_DWG_to_Rec709_G24_SC80\.dctl$/.test(g.post.luts[1])), 'eigene Post-Clips umgestellt: ' + JSON.stringify(ao.groups.slice(0, 3)) + ' ' + ours[0].post.luts[1]);
+  assert.strictEqual(foreign.post.luts[1], '/Felix/CST_DWG_709.dctl', 'fremder CST bleibt');
+  assert(fs.readFileSync(ours[0].post.luts[1], 'utf8').includes('Sättigungskompression'));
+  assert.strictEqual(store.loadSettings().highlightSatCompression, true);
+  ao = await service.applyOutput('rec709_24', { satCompression: false });
+  assert(ours.every((g) => /AutoGrade_DWG_to_Rec709_G24\.dctl$/.test(g.post.luts[1])), 'wieder aus');
+  // Ausgabe umschalten tauscht vorhandene AutoGrade-Post-Clips (vorher: blieben stehen)
+  await service.applyOutput('rec709_22');
+  assert(ours.every((g) => /AutoGrade_DWG_to_Rec709_G22\.dctl$/.test(g.post.luts[1])), 'auf 2.2 umgestellt');
+  await service.applyOutput('p3dci');
+  assert(ours.every((g) => /AutoGrade_DWG_to_P3DCI_G26\.dctl$/.test(g.post.luts[1])), 'auf DCI-P3 umgestellt');
+  assert.strictEqual(foreign.post.luts[1], '/Felix/CST_DWG_709.dctl', 'fremder CST bleibt auch beim Ausgabewechsel');
+  await service.applyOutput('rec709_24');
+  console.log('✓ Sättigungskompression: Schalter (aus = Standard); Ausgabe 2.4/2.2/DCI-P3 tauscht nur AutoGrade-Post-Clips, eigener CST bleibt');
   console.log('\nAlle Ablauftests bestanden.');
 })().catch((e) => { console.error(e); process.exit(1); });

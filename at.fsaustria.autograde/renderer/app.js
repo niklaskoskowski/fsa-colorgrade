@@ -425,6 +425,8 @@ function fillSettings() {
     $$(`${id} button`).forEach((b) => b.classList.toggle('active', b.dataset.v === s[key]));
   }
   $$('[data-node]').forEach((el) => { el.value = s.nodes[el.dataset.node] || ''; });
+  $('#chkSatComp').checked = !!s.highlightSatCompression;
+  $('#numSatKnee').value = s.highlightSatKnee ?? 0.8;
   $('#rngStrength').value = Math.round(s.strength * 100);
   $('#outStrength').textContent = `${Math.round(s.strength * 100)} %`;
   $('#txtProfiles').value = JSON.stringify(s.profiles, null, 2);
@@ -692,6 +694,17 @@ function bind() {
       await rescan();
     });
   });
+  const applySatComp = () => task('Stelle Post-Clip um …', async () => {
+    const on = $('#chkSatComp').checked, knee = Number($('#numSatKnee').value);
+    const r = await api('applyOutput', app.settings.outputTransform, { satCompression: on, satKnee: knee });
+    app.settings = await api('getSettings');
+    const changed = (r.groups || []).filter((g) => /DCTL|3D-LUT/.test(g.post)).length;
+    (r.groups || []).forEach((g) => log(`Post-Clip · ${g.name}: ${g.post}`));
+    toast(on ? `Sättigungskompression an (ab ${app.settings.highlightSatKnee}) – ${changed} Gruppen umgestellt.` : `Sättigungskompression aus – ${changed} Gruppen umgestellt.`);
+    await rescan();
+  });
+  $('#chkSatComp').addEventListener('change', applySatComp);
+  $('#numSatKnee').addEventListener('change', () => { if ($('#chkSatComp').checked) applySatComp(); else saveSettings({ highlightSatKnee: Number($('#numSatKnee').value) }); });
   $('#segExpSpace').addEventListener('click', async (e) => {
     const v = e.target.dataset?.v; if (!v) return;
     $$('#segExpSpace button').forEach((b) => b.classList.toggle('active', b.dataset.v === v));
