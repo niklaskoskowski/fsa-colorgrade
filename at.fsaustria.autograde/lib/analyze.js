@@ -275,6 +275,7 @@
       p99: CM.percentile(valid.map((s) => s.m.p99), 0.9),
       p01: CM.percentile(valid.map((s) => s.m.p01), 0.1),
       clipFrac: CM.median(valid.map((s) => s.m.clipFrac)),
+      plateauFrac: medianOf(valid, 'plateauFrac'),
       colorClipFrac: medianOf(valid, 'colorClipFrac'),
       neonFrac: medianOf(valid, 'neonFrac'),
       crushFrac: medianOf(valid, 'crushFrac'),
@@ -348,6 +349,21 @@
     };
   }
 
+  /**
+   * Echtes Clipping („pinned“): Anteil der Pixel genau auf dem höchsten Wert des Frames (flaches Plateau) –
+   * gemessen am szenenbezogenen Proxy VOR der Display-Umrechnung. Helle Wolken mit Zeichnung verteilen sich über
+   * viele Werte; ein ausgebrannter Sensor sammelt sich auf einem. Nur ab Code 200 (8 Bit), sonst ist nichts hell.
+   */
+  function plateauFrac(data, w, h) {
+    const n = w * h;
+    let top = 0;
+    for (let p = 0; p < n; p++) { const i = p * 4, mx = Math.max(data[i], data[i + 1], data[i + 2]); if (mx > top) top = mx; }
+    if (top < 200) return 0;
+    let c = 0;
+    for (let p = 0; p < n; p++) { const i = p * 4; if (Math.max(data[i], data[i + 1], data[i + 2]) >= top - 1) c++; }
+    return c / n;
+  }
+
   /** Verteilt Sample-Zeitpunkte über die sichtbaren Bereiche eines Clips. */
   function sampleFrames(intervals, fps, sampleFps, maxSamples) {
     const total = intervals.reduce((a, [s, e]) => a + (e - s), 0);
@@ -367,5 +383,5 @@
     return [...new Set(out)];
   }
 
-  return { ANALYSIS_VERSION, analyzeFrame, aggregateClip, sampleFrames, wbLogs, measureNoise };
+  return { ANALYSIS_VERSION, analyzeFrame, aggregateClip, sampleFrames, wbLogs, measureNoise, plateauFrac };
 });

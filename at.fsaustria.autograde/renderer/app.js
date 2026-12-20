@@ -320,6 +320,8 @@ async function analyze(ids, round = 0) {
           await seek(video, t);
           ctx.drawImage(video, 0, 0, W, H);
           const img = ctx.getImageData(0, 0, W, H);
+          // echtes Clipping (Plateau) vor der Display-Umrechnung messen – szenenbezogen
+          const plateau = Analyze.plateauFrac(img.data, W, H);
           if (prep.mode === 'scene') { window.ColorMath.diFrameToDisplay(img.data); ctx.putImageData(img, 0, 0); }
           let faces = [];
           if (detector) {
@@ -331,7 +333,7 @@ async function analyze(ids, round = 0) {
               }));
             } catch (_) { /* einzelnes Frame ignorieren */ }
           }
-          samples.push({ frame: frames[i], m: Analyze.analyzeFrame(img.data, W, H, faces) });
+          samples.push({ frame: frames[i], m: { ...Analyze.analyzeFrame(img.data, W, H, faces), plateauFrac: plateau } });
           if (i === Math.floor(frames.length / 2)) {
             tctx.drawImage(cv, 0, 0, thumbCv.width, thumbCv.height);
             thumb = thumbCv.toDataURL('image/jpeg', 0.72);

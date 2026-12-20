@@ -363,7 +363,8 @@ function computeCorrections(clips, s) {
     // Nacht/Low-Key: Motiv wirklich dunkel (< 15 %), nicht nur „etwas unterbelichtet“ (das macht der normale Weg)
     const dark = s.darkSceneWheels !== false && dmRaw >= 1.0 && subjHi < 0.8 && subj < 0.15;
     // Geclippte Fläche > 5 % („pinned“, flaches Plateau): Highlights nur mäßig, sonst graue Flächen statt Zeichnung
-    const pinned = clipF > 0.05;
+    // gemessen als Plateau am szenenbezogenen Bild (Sensor-Clipping); ältere Messungen ohne Plateau: Display-Clipping
+    const pinned = (Number.isFinite(m.plateauFrac) ? m.plateauFrac : clipF) > 0.05;
     let exp = space === 'linear' ? { space, gain: Math.pow(2, dm * k), offset: 0, gamma: 0 } : { space, gain: 1, offset: dm * k * S, gamma: 0 };
     let sh99 = shifted(p99, dm * k), con, nightMid = null;
     if (dark && space === 'linear') {
@@ -398,6 +399,10 @@ function computeCorrections(clips, s) {
     } else {
       con = fitContrast(xs, xm, xh, ys, yh, s.contrastMode !== 'fit', mode, pivot);
     }
+    // Highlights auf das Bild NACH dem Kontrast rechnen: der CONTRAST-Node schiebt die Spitzen wieder hoch,
+    // was der Highlights-Regler im EXP vorher schon zurückholen muss (Nacht: Motiv-Lichter statt Lichtpunkte)
+    const conMap = (x) => Math.pow(Math.max(x * con.slope + con.offset, 0), con.power);
+    sh99 = dispOf(conMap(expMap(dark ? diOf(subjHi) : diOf(p99), exp)));
 
     // BAL – Weißabgleich + Hautton (linear)
     let g = [0, 0, 0];

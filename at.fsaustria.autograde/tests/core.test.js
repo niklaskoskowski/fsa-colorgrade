@@ -435,4 +435,24 @@ t('Scope-Prüfung: normale Szene lernt den echten Offset, dunkle Szene trifft pe
   assert(d.wheels.gain > 2, `Gain trägt: ${JSON.stringify(d.wheels)}`);
 });
 
+t('Highlights: nach dem Kontrast gerechnet; „pinned“ nur bei echtem Sensor-Clipping (Plateau)', () => {
+  const W = 160, H = 90;
+  // Plateau-Messung: Sensor-Clipping sammelt sich auf einem Wert, helle Wolken mit Zeichnung nicht
+  const mk = (fn) => { const d = new Uint8ClampedArray(W * H * 4); for (let y = 0; y < H; y++) for (let x = 0; x < W; x++) { const i = (y * W + x) * 4, v = Math.round(fn(x / W, y / H) * 255); d[i] = d[i + 1] = d[i + 2] = v; d[i + 3] = 255; } return d; };
+  const clipped = mk((u, v) => (v < 0.3 ? 0.93 : 0.3 + 0.3 * u));
+  const clouds = mk((u, v) => (v < 0.3 ? 0.80 + 0.13 * u * v * 3 : 0.3 + 0.3 * u));
+  assert(A.plateauFrac(clipped, W, H) > 0.25, 'Sensor-Clipping erkannt');
+  assert(A.plateauFrac(clouds, W, H) < 0.03, 'Wolken mit Zeichnung sind kein Plateau');
+  assert.strictEqual(A.plateauFrac(mk(() => 0.4), W, H), 0, 'dunkles Bild: kein Plateau');
+  // gleiche Messung, im Display >5 % geclippt: mit Plateau gedeckelt, ohne Plateau (Wolken mit Zeichnung) frei
+  const base = A.aggregateClip([0, 5, 10].map((f) => ({ frame: f, m: A.analyzeFrame(mk((u, v) => (v < 0.3 ? 1 : 0.35 + 0.25 * u)), W, H, []) })), DEFAULT_SETTINGS);
+  const run = (m) => computeCorrections([{ id: 'a', camera: 'x', m }], { ...DEFAULT_SETTINGS, wbMode: 'neutral' }).get('a');
+  const pinned = run({ ...base, plateauFrac: 0.3 }), free = run({ ...base, plateauFrac: 0 });
+  assert(pinned.highlights.slider >= -35, `Plateau → max −35: ${pinned.highlights.slider}`);
+  assert(free.highlights.slider < pinned.highlights.slider, `ohne Plateau stärker: ${free.highlights.slider}`);
+  // nach dem Kontrast: hebt CONTRAST die Spitze an, muss der Regler mindestens so stark sein wie ohne Kontrast-Hub
+  const flat = run({ ...base, plateauFrac: 0, p02: 0.12 }); // flaches Schwarz → Kontrast > 1
+  assert(+flat.cdl.contrast.Slope.split(' ')[0] > 1 && flat.highlights.slider <= free.highlights.slider, `${flat.contrast} / ${flat.highlights.slider} vs ${free.highlights.slider}`);
+});
+
 console.log(`\n${passed} Tests bestanden.`);
