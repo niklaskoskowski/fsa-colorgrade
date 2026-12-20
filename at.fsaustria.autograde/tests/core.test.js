@@ -76,8 +76,9 @@ t('Konservativ begrenzt stärker als voll', () => {
   const agg = A.aggregateClip([0, 5, 10].map((f) => ({ frame: f, m })), DEFAULT_SETTINGS);
   const k = computeCorrections([{ id: 'a', camera: 'x', m: agg }], { ...DEFAULT_SETTINGS, strength: 1 }).get('a');
   const v = computeCorrections([{ id: 'a', camera: 'x', m: agg }], { ...DEFAULT_SETTINGS, strength: 1, mode: 'voll' }).get('a');
-  // sehr dunkel → Dunkel-Modus: konservativ bis 2.5 EV, voll mehr
-  assert(k.dark && k.exposureStops <= 2.7 && v.exposureStops > k.exposureStops, `${k.exposureStops} / ${v.exposureStops}`);
+  // sehr dunkel → Nachtszene: beide Modi auf dasselbe Nacht-Ziel (unteres Drittel), höchstens maxDarkExp
+  assert(k.dark && v.dark && k.exposureStops <= 3.01 && Math.abs(v.exposureStops - k.exposureStops) < 0.3, `${k.exposureStops} / ${v.exposureStops}`);
+  assert(+k.scopeWant.mid <= 0.24 + 1e-9, `Nacht-Ziel ${k.scopeWant.mid}`);
   // normal belichtet, nur etwas dunkel → konservativ höchstens 1 EV
   const m2 = A.analyzeFrame(makeFrame(W, H, 0.22, [1, 1, 1]), W, H, []);
   const agg2 = A.aggregateClip([0, 5, 10].map((f) => ({ frame: f, m: m2 })), DEFAULT_SETTINGS);
@@ -182,7 +183,9 @@ t('Flaches Bild: CONTRAST-CDL hebt Kontrast, Mitte bleibt, keine Farbverschiebun
     if (contrastMode === 'pivot') assert.strictEqual(c.power, 1);
     const [s1, s2, s3] = c.cdl.contrast.Slope.split(' ');
     assert(s1 === s2 && s2 === s3);
-    const mid = applyToDI([c.pivot - c.num.expOffset, c.pivot - c.num.expOffset, c.pivot - c.num.expOffset], c);
+    // Eingang, der nach EXP genau auf dem Pivot landet (EXP linear: ÷ Gain im Szenenlicht; DI: − Offset)
+    const inv = c.num.expSpace === 'linear' ? CM.diEncode(CM.diDecode(c.pivot) / c.num.expGain) : c.pivot - c.num.expOffset;
+    const mid = applyToDI([inv, inv, inv], c);
     assert(Math.abs(mid[1] - c.pivot) < 0.005, `Pivot bleibt: ${mid[1]} vs ${c.pivot}`);
     assert(Math.abs(mid[0] - mid[2]) < 1e-6);
     const blk = CM.diEncode(CM.displayToScene(0.25)) * 0.85;
@@ -231,17 +234,19 @@ t('CST: Hersteller-Mittelgrau wird zu 18 %, Grau bleibt neutral, DCTL = JS-Mathe
   assert(CST.supports('c-log2') && !CST.supports('GoPro'));
 });
 
-t('Kompakt-CDL entspricht den vier Einzel-Nodes (für Grau exakt)', () => {
+t('Kompakt-CDL entspricht den vier Einzel-Nodes (EXP im DI exakt, linear als Offset-Näherung)', () => {
   const { applyToDI } = require('../lib/correction');
   const W = 160, H = 90;
   const m = A.analyzeFrame(makeFrame(W, H, 0.3, [1, 1, 1]), W, H, []);
   const agg = A.aggregateClip([0, 5, 10].map((f) => ({ frame: f, m })), DEFAULT_SETTINGS);
-  const c = computeCorrections([{ id: 'a', camera: 'x', m: agg }], { ...DEFAULT_SETTINGS, strength: 1, wbMode: 'neutral' }).get('a');
-  const sl = +c.cdl.compact.Slope.split(' ')[0], of = c.cdl.compact.Offset.split(' ').map(Number), pw = +c.cdl.compact.Power.split(' ')[0];
-  for (const x of [0.2, 0.35, 0.5]) {
-    const ref = applyToDI([x, x, x], c);
-    const cmp = of.map((o) => Math.pow(Math.max(x * sl + o, 0), pw));
-    cmp.forEach((v, i) => assert(Math.abs(v - ref[i]) < 0.004, `${x}: ${v} vs ${ref[i]}`));
+  for (const [space, tol] of [['di', 0.004], ['linear', 0.015]]) {
+    const c = computeCorrections([{ id: 'a', camera: 'x', m: agg }], { ...DEFAULT_SETTINGS, strength: 1, wbMode: 'neutral', expNodeSpace: space }).get('a');
+    const sl = +c.cdl.compact.Slope.split(' ')[0], of = c.cdl.compact.Offset.split(' ').map(Number), pw = +c.cdl.compact.Power.split(' ')[0];
+    for (const x of [0.2, 0.35, 0.5]) {
+      const ref = applyToDI([x, x, x], c);
+      const cmp = of.map((o) => Math.pow(Math.max(x * sl + o, 0), pw));
+      cmp.forEach((v, i) => assert(Math.abs(v - ref[i]) < tol, `${space} ${x}: ${v} vs ${ref[i]}`));
+    }
   }
 });
 
@@ -337,13 +342,16 @@ t('Highlights-Regler: heißes Außenbild ≈ −50 (Felix), normales Bild 0', ()
     const agg = A.aggregateClip([0, 5, 10].map((f) => ({ frame: f, m: A.analyzeFrame(d, W, H, []) })), DEFAULT_SETTINGS);
     return computeCorrections([{ id: 'a', camera: 'x', m: agg }], { ...DEFAULT_SETTINGS, strength, wbMode: 'neutral' }).get('a');
   };
-  // Sonne, weiße Zelte/Shirts knapp am Clipping (wie Felix' Screenshot)
-  const hot = run((u, v) => (v < 0.3 ? 0.97 + 0.03 * u : 0.35 + 0.25 * u));
+  // Sonne, weiße Zelte/Shirts knapp am Clipping, aber kein flaches Plateau (Test-Screenshot im Feedback)
+  const hot = run((u, v) => (v < 0.3 ? 0.955 + 0.025 * u : 0.35 + 0.25 * u));
   assert(hot.highlights && hot.highlights.slider <= -45 && hot.highlights.slider >= -60, JSON.stringify(hot.highlights));
   const calm = run((u, v) => 0.25 + 0.4 * u * v);
   assert(!calm.highlights || calm.highlights.slider === 0, JSON.stringify(calm.highlights));
-  const half = run((u, v) => (v < 0.3 ? 0.97 + 0.03 * u : 0.35 + 0.25 * u), 0.4);
+  const half = run((u, v) => (v < 0.3 ? 0.955 + 0.025 * u : 0.35 + 0.25 * u), 0.4);
   assert(half.highlights.slider > hot.highlights.slider, 'Stärke skaliert den Regler');
+  // großer, flach geclippter Himmel (> 5 %): nur mäßig, sonst graue Fläche
+  const pinned = run((u, v) => (v < 0.3 ? 1 : 0.35 + 0.25 * u));
+  assert(pinned.highlights && pinned.highlights.slider >= -35 && pinned.highlights.slider < 0, JSON.stringify(pinned.highlights));
 });
 
 t('Standbilder werden erkannt', () => {
@@ -352,7 +360,7 @@ t('Standbilder werden erkannt', () => {
   assert(!isStillImage('C0001.MP4') && !isStillImage('A001.R3D'));
 });
 
-t('Dunkle Szene: Offset setzt das Schwarz, Gain trägt die Mitten, Highlights, Gamma leicht – kein Lift', () => {
+t('Nachtszene (Blueprint): EXP linear nur Gain, unteres Drittel, Schwarz per CONTRAST – kein Offset, kein Lift', () => {
   const { applyToDI } = require('../lib/correction');
   const W = 160, H = 90;
   const run = (fn, extra = {}) => {
@@ -367,21 +375,28 @@ t('Dunkle Szene: Offset setzt das Schwarz, Gain trägt die Mitten, Highlights, G
   // Event-Saal: Publikum im Dunkeln, Beamer-Leinwand, Lichterkette (kleine geclippte Punkte)
   const hall = (u, v) => ((((u * 37 + v * 53) * 97) % 1) < 0.006 ? 1 : v < 0.35 && u > 0.3 && u < 0.7 ? 0.5 : 0.015 + 0.11 * (1 - v) * (0.4 + u * 0.6));
   const { agg, c } = run(hall);
-  assert(c.dark, 'als dunkle Szene erkannt (Lichtquellen zählen nicht)');
+  assert(c.dark && c.expSpace === 'linear', 'Nachtszene, EXP linear');
   const w = c.expWheels;
-  assert(Math.abs(w.offset) < 0.05 && w.gain > 2 && w.gamma > 0 && w.gamma <= 0.05 / 4 + 1e-9, JSON.stringify(w));
-  assert(c.highlights && c.highlights.slider < 0, 'Leinwand wird vom Gain hochgeschoben → Highlights');
-  // ohne Leinwand: nur Lichtpunkte → keine Highlights
-  const dots = run((u, v) => ((((u * 37 + v * 53) * 97) % 1) < 0.006 ? 1 : 0.015 + 0.11 * (1 - v) * (0.4 + u * 0.6))).c;
-  assert(dots.dark && (!dots.highlights || dots.highlights.slider === 0), `Lichtpunkte allein: ${JSON.stringify(dots.highlights)}`);
+  assert(w.offset === 0 && w.gamma === 0 && w.gain > 2, `nur Gain: ${JSON.stringify(w)}`);
+  assert(+c.scopeWant.mid <= 0.24 + 1e-9, `unteres Drittel: ${c.scopeWant.mid}`);
+  assert(Math.abs(c.pivot - 0.336) < 1e-9, 'Pivot 0.336');
   const di = (d) => CM.diEncode(CM.displayToScene(d)), disp = (x) => CM.sceneToDisplay(Math.max(CM.diDecode(x), 0));
   const out = (d) => disp(applyToDI([di(d), di(d), di(d)], c)[1]);
   const mid1 = out(agg.subj), blk1 = out(Math.max(agg.p02, 0.005));
-  assert(mid1 > agg.subj * 2.5, `Mitten deutlich heller: ${agg.subj.toFixed(3)} → ${mid1.toFixed(3)}`);
+  assert(mid1 > agg.subj * 2 && mid1 < 0.34, `Mitten heller, aber Nacht: ${agg.subj.toFixed(3)} → ${mid1.toFixed(3)}`);
   assert(blk1 < 0.06, `Schwarz nicht milchig: ${blk1.toFixed(3)}`);
-  // normal belichtete Szene → kein Dunkel-Modus, EXP nur Offset
-  const day = run((u, v) => 0.08 + 0.75 * u * (1 - 0.3 * v)).c;
-  assert(!day.dark && day.expWheels.gain === 1 && day.expWheels.gamma === 0);
+  // nur Lichtpunkte, keine Leinwand → keine Highlights
+  const dots = run((u, v) => ((((u * 37 + v * 53) * 97) % 1) < 0.006 ? 1 : 0.015 + 0.11 * (1 - v) * (0.4 + u * 0.6))).c;
+  assert(dots.dark && (!dots.highlights || dots.highlights.slider === 0), `Lichtpunkte allein: ${JSON.stringify(dots.highlights)}`);
+  // verrauscht → Belichtung am Rauschboden gedeckelt
+  const noisy = computeCorrections([{ id: 'a', camera: 'x', m: { ...agg, noise: { ok: true, luma: 3, chroma: 3 } } }], { ...DEFAULT_SETTINGS, wbMode: 'neutral' }).get('a');
+  assert(Math.log2(noisy.expWheels.gain) <= 1.5 + 1e-4 && noisy.notes.some((n) => /Rauschboden/.test(n)), JSON.stringify(noisy.expWheels));
+  // normal unterbelichteter Tag (Motiv 25 %) ist keine Nacht: EXP-Gain Richtung Tagesziel
+  const day = run((u, v) => 0.12 + 0.3 * u * (1 - 0.3 * v)).c;
+  assert(!day.dark && day.expWheels.gain > 1 && day.expWheels.offset === 0, JSON.stringify(day.expWheels));
+  // EXP-Node noch im Log (DI): alter Weg mit Offset bleibt verfügbar
+  const diPath = run(hall, { expNodeSpace: 'di' }).c;
+  assert(diPath.expSpace === 'di' && diPath.dark, 'DI-Weg');
   assert(!run(hall, { darkSceneWheels: false }).c.dark, 'abschaltbar');
 });
 

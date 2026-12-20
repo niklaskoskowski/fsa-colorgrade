@@ -178,7 +178,15 @@
             <button data-v="rcm">Resolve Color Management</button>
           </div>
           <p class="muted small"><b>Color Groups:</b> Clips werden nach Kamera in die Gruppen der Doku einsortiert (C-Log2, RWG, S-Log3_cine …).
-            Jede Gruppe braucht Pre-Clip <code>CAM&gt;DWG</code> und Post-Clip <code>DWG&gt;709</code>. <b>RCM:</b> Eingangsfarbraum pro Clip, keine Gruppen.</p>
+            Jede Gruppe braucht Pre-Clip <code>CAM&gt;DWG</code> und Post-Clip <code>DWG&gt;Ausgabe</code>. <b>RCM:</b> Eingangsfarbraum pro Clip, keine Gruppen.</p>
+          <h3>Ausgabe (Post-Clip)</h3>
+          <div class="seg" id="segOutput">
+            <button data-v="rec709_24">Rec.709 · Gamma 2.4</button>
+            <button data-v="rec709_22">Rec.709 · Gamma 2.2</button>
+            <button data-v="p3dci">DCI-P3 · Gamma 2.6</button>
+          </div>
+          <p class="muted small">2.4 = Standard fürs Graden/Broadcast, 2.2 = Web/LCD, DCI-P3 = Kino (DCI-Weiß, Grau bleibt neutral).
+            Umschalten tauscht den Post-Clip aller Gruppen, die AutoGrade befüllt hat – eigene CSTs bleiben. Bei RCM wird der Projekt-Ausgabefarbraum gesetzt.</p>
           <label class="row check"><input data-key="assignGroups" type="checkbox"> Clips automatisch in Gruppen einsortieren</label>
           <label class="row check"><input data-key="useVersions" type="checkbox"> Eigene Grade-Version „AutoGrade“ pro Clip (Original bleibt erhalten)</label>
           <label class="row check"><input data-key="compactFallback" type="checkbox"> Ohne Node-Baum: Kompaktmodus (eine CDL in Node 1)</label>
@@ -189,7 +197,7 @@
           <h2>Node-Baum</h2>
           <p id="tplStatus" class="muted">–</p>
           <p class="small muted">AutoGrade schreibt per CDL nur in diese vier Nodes – alles andere (NR, TEMP, HDR, WARPER, CURVES, TRIM, PW, TEXTURE, FINAL) bleibt eure Handarbeit.
-            <b>BAL</b> braucht Gamma „Linear“, <b>SAT</b> Farbraum HSV mit Kanal 1 + 3 aus.</p>
+            <b>EXP</b> und <b>BAL</b> brauchen Gamma „Linear“, <b>SAT</b> Farbraum HSV mit Kanal 1 + 3 aus.</p>
           <label class="row">Belichtung <input data-node="exp" type="text"></label>
           <label class="row">Balance <input data-node="bal" type="text"></label>
           <label class="row">Kontrast <input data-node="contrast" type="text"></label>
@@ -238,10 +246,16 @@
 
         <div class="card">
           <h2>Regeln</h2>
+          <h3>EXP-Node (Gamma des Nodes)</h3>
+          <div class="seg" id="segExpSpace">
+            <button data-v="linear">Linear – Belichtung über Gain</button>
+            <button data-v="di">Log (DI) – alter Weg</button>
+          </div>
+          <p class="muted small">Linear (Blueprint): +1 Blende = Gain ×2, kein Offset. Der Selbsttest unter Diagnose erkennt das Gamma des Nodes und stellt es hier ein.</p>
           <h3>Kontrast-Node</h3>
           <div class="seg" id="segContrast">
-            <button data-v="fit">Kontrast + Pivot + Gamma</button>
-            <button data-v="pivot">Felix-strikt: nur Kontrast + Pivot</button>
+            <button data-v="pivot">Kontrast + Pivot 0.336 (Blueprint)</button>
+            <button data-v="fit">zusätzlich Gamma (Power)</button>
           </div>
           <h3>Sättigungs-Node</h3>
           <div class="seg" id="segSat">
@@ -260,7 +274,9 @@
           <label class="row">Lichter: Weißpunkt
             <input data-key="highlightTarget" type="number" min="0.8" max="1" step="0.01"></label>
           <label class="row check"><input data-key="scopeCheck" type="checkbox"> Scopes prüfen: fertiges Bild messen und EXP nachführen</label>
-          <label class="row check"><input data-key="darkSceneWheels" type="checkbox"> Dunkle Szenen: Offset → Gain → Highlights → Gamma im EXP (kein Lift)</label>
+          <label class="row check"><input data-key="darkSceneWheels" type="checkbox"> Nachtszenen: Belichtung nur über Gain, unteres Drittel (kein Offset, kein Lift)</label>
+          <label class="row">Nachtszenen: Ziel Motiv (unteres Drittel)
+            <input data-key="nightTarget" type="number" min="0.1" max="0.33" step="0.01"></label>
           <label class="row">Toleranz ohne Korrektur (Blenden)
             <input data-key="deadbandStops" type="number" min="0" max="1" step="0.05"></label>
         </div>

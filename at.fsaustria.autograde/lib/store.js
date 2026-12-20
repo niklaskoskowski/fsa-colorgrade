@@ -12,10 +12,14 @@ const ROOT = path.join(os.homedir(), 'Library', 'Application Support', 'AutoGrad
 const SETTINGS_FILE = path.join(ROOT, 'settings.json');
 
 const DEFAULT_SETTINGS = {
-  version: 3, // bei Änderung der Standard-Kameraprofile erhöhen (gespeicherte Profile werden dann ersetzt)
+  version: 4, // 3: neue Kameraprofile · 4: Blueprint (EXP linear, Pivot 0.336, Kontrast ohne Power)
   pipeline: 'groups', // 'groups' = Color Groups nach FSA-Doku · 'rcm' = Resolve Color Management
+  outputTransform: 'rec709_24', // Post-Clip/RCM-Ausgabe: 'rec709_24' | 'rec709_22' | 'p3dci'
   nodes: { exp: 'EXP', bal: 'BAL', contrast: 'CONTRAST', sat: 'SAT', look: 'LOOK', nr: 'NR' },
-  contrastMode: 'fit', // 'fit' = Kontrast + Pivot + Gamma · 'pivot' = nur Kontrast + Pivot (Felix-strikt)
+  contrastMode: 'pivot', // 'pivot' = Kontrast + Pivot (Blueprint) · 'fit' = zusätzlich Gamma (Power)
+  contrastPivot: 0.336, // fester Pivot = 18 % Grau in DaVinci Intermediate
+  expNodeSpace: 'linear', // Gamma des EXP-Nodes: 'linear' (Blueprint: Belichtung = Gain) · 'di' (Log, alter Weg)
+  nightTarget: 0.24, // Nachtszenen: Motiv im unteren Drittel lassen (Display 0–1)
   satMethod: 'hsv', // 'hsv' = SAT-Node in HSV, nur Kanal 2 · 'cdl' = CDL-Sättigung
   assignGroups: true,
   useVersions: true, // vor dem ersten Eingriff eine eigene Grade-Version anlegen – der bisherige Grade bleibt erhalten
@@ -88,7 +92,9 @@ function writeJson(file, data) {
 
 function loadSettings() {
   const s = readJson(SETTINGS_FILE, {});
-  if (s.version !== DEFAULT_SETTINGS.version) { delete s.profiles; s.version = DEFAULT_SETTINGS.version; }
+  if ((s.version || 0) < 3) delete s.profiles; // Standard-Kameraprofile ersetzt
+  if ((s.version || 0) < 4) { delete s.contrastMode; } // Blueprint: Kontrast nur mit Pivot
+  s.version = DEFAULT_SETTINGS.version;
   const merged = { ...DEFAULT_SETTINGS, ...s, nodes: { ...DEFAULT_SETTINGS.nodes, ...(s.nodes || {}) }, look: { ...DEFAULT_SETTINGS.look, ...(s.look || {}) } };
   if (!Array.isArray(merged.profiles) || !merged.profiles.length) merged.profiles = DEFAULT_PROFILES;
   return merged;

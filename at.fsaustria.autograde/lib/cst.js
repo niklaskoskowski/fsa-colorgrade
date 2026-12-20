@@ -2,7 +2,7 @@
  * AutoGrade – Farbraum-Transformationen als DCTL (exakt) bzw. 3D-LUT (Fallback).
  * Damit kann das Plugin die Color Groups der FSA-Doku selbst befüllen:
  *   Pre-Clip  CAM>DWG : Kamera-Log/Gamut → DaVinci Wide Gamut / DaVinci Intermediate
- *   Post-Clip DWG>709 : DaVinci Wide Gamut / Intermediate → Rec.709 Gamma 2.2 (mit Tonemapping)
+ *   Post-Clip DWG>OUT : DaVinci Wide Gamut / Intermediate → Ausgabe (Rec.709 Gamma 2.4 / 2.2, DCI-P3 Gamma 2.6; mit Tonemapping)
  * Die API kann keine CST-Effekte anlegen, wohl aber eine LUT/DCTL auf einen vorhandenen Node setzen.
  */
 'use strict';
@@ -21,7 +21,17 @@ const GAMUTS = {
   vgamut: { r: [0.73, 0.28], g: [0.165, 0.84], b: [0.1, -0.03], w: D65 },
   dgamut: { r: [0.71, 0.31], g: [0.21, 0.88], b: [0.09, -0.08], w: D65 },
   bwg5: { r: [0.7177215, 0.3171181], g: [0.228041, 0.861569], b: [0.1005841, -0.0820452], w: D65 },
+  // DCI-P3 mit DCI-Weiß (Kino); D65 wird per Bradford auf DCI-Weiß angepasst → Grau bleibt R=G=B
+  p3dci: { r: [0.68, 0.32], g: [0.265, 0.69], b: [0.15, 0.06], w: [0.314, 0.351] },
 };
+
+/** Ausgabe-Farbräume (Post-Clip). rcm = Name in Resolves Projekteinstellung „Output color space“. */
+const OUTPUTS = {
+  rec709_24: { label: 'Rec.709 · Gamma 2.4', gamut: 'rec709', gamma: 2.4, file: 'Rec709_G24', rcm: 'Rec.709 Gamma 2.4' },
+  rec709_22: { label: 'Rec.709 · Gamma 2.2', gamut: 'rec709', gamma: 2.2, file: 'Rec709_G22', rcm: 'Rec.709 Gamma 2.2' },
+  p3dci: { label: 'DCI-P3 · Gamma 2.6', gamut: 'p3dci', gamma: 2.6, file: 'P3DCI_G26', rcm: 'P3-DCI' },
+};
+const outputOf = (key) => OUTPUTS[key] || OUTPUTS.rec709_24;
 
 const LC4 = (() => {
   const a = (Math.pow(2, 18) - 16) / 117.45, b = (1023 - 95) / 1023, c = 95 / 1023;
@@ -130,30 +140,47 @@ ${TRANSFORM}
 `;
 }
 
-/** DWG/DI → Rec.709 Gamma 2.2 (Display, 0..1) – gleiches Tonemapping wie das Messmodell. */
-function diToDisplay(rgb, gamma = 2.2) {
-  const l = CM.apply3(CM.MDWG_TO_709, rgb.map(CM.diDecode));
-  const Y = Math.max(1e-6, 0.2126 * l[0] + 0.7152 * l[1] + 0.0722 * l[2]);
+// Bradford-Weißpunktanpassung (D65 → Zielweiß), damit Grau grau bleibt
+const BRADFORD = [0.8951, 0.2664, -0.1614, -0.7502, 1.7135, 0.0367, 0.0389, -0.0685, 1.0296];
+function adaptMatrix(fromXY, toXY) {
+  const xyz = (xy) => [xy[0] / xy[1], 1, (1 - xy[0] - xy[1]) / xy[1]];
+  const a = CM.apply3(BRADFORD, xyz(fromXY)), b = CM.apply3(BRADFORD, xyz(toXY));
+  const D = [b[0] / a[0], 0, 0, 0, b[1] / a[1], 0, 0, 0, b[2] / a[2]];
+  return CM.mul3(CM.inv3(BRADFORD), CM.mul3(D, BRADFORD));
+}
+const outMatrix = (o) => {
+  const tgt = GAMUTS[o.gamut];
+  const cat = adaptMatrix(D65, tgt.w);
+  return CM.mul3(CM.inv3(CM.rgbToXYZMatrix(tgt)), CM.mul3(cat, CM.rgbToXYZMatrix(CM.PRIMARIES.dwg)));
+};
+const DWG_Y = () => CM.DWG_LUMA;
+
+/** DWG/DI → Ausgabe (Display, 0..1) – gleiches Tonemapping wie die DCTL. output: Schlüssel aus OUTPUTS. */
+function diToDisplay(rgb, output = 'rec709_24') {
+  const o = outputOf(output), M = outMatrix(o);
+  const lin = rgb.map(CM.diDecode);
+  const L = DWG_Y();
+  const Y = Math.max(1e-6, L[0] * lin[0] + L[1] * lin[1] + L[2] * lin[2]);
   const k = CM.tonemap(Y) / Y;
-  return l.map((v) => Math.pow(CM.clamp(v * k, 0, 1), 1 / gamma));
+  return CM.apply3(M, lin).map((v) => Math.pow(CM.clamp(v * k, 0, 1), 1 / o.gamma));
 }
 
-function outDctl(gamma = 2.2) {
-  const M = CM.MDWG_TO_709;
-  return `// AutoGrade DWG>709 – DaVinci Wide Gamut / DaVinci Intermediate -> Rec.709 Gamma ${gamma} (luminanzbasiertes Tonemapping)
+function outDctl(output = 'rec709_24') {
+  const o = outputOf(output), M = outMatrix(o), L = DWG_Y();
+  return `// AutoGrade DWG>OUT – DaVinci Wide Gamut / DaVinci Intermediate -> ${o.label} (luminanzbasiertes Tonemapping)
 __DEVICE__ float ag_lin(float y) { return y <= 0.02740668f ? y / 10.44426855f : _powf(2.0f, y / 0.07329248f - 7.0f) - 0.0075f; }
-__DEVICE__ float ag_out(float v) { return _powf(_fminf(_fmaxf(v, 0.0f), 1.0f), ${F(1 / gamma)}); }
+__DEVICE__ float ag_out(float v) { return _powf(_fminf(_fmaxf(v, 0.0f), 1.0f), ${F(1 / o.gamma)}); }
 ${TRANSFORM}
 {
     const float r = ag_lin(p_R);
     const float g = ag_lin(p_G);
     const float b = ag_lin(p_B);
+    const float Y = _fmaxf(${F(L[0])} * r + ${F(L[1])} * g + ${F(L[2])} * b, 0.000001f);
+    const float x = Y * 0.6f;
+    const float k = _fminf((x * (2.51f * x + 0.03f)) / (x * (2.43f * x + 0.59f) + 0.14f), 1.0f) / Y;
     const float R = ${F(M[0])} * r + ${F(M[1])} * g + ${F(M[2])} * b;
     const float G = ${F(M[3])} * r + ${F(M[4])} * g + ${F(M[5])} * b;
     const float B = ${F(M[6])} * r + ${F(M[7])} * g + ${F(M[8])} * b;
-    const float Y = _fmaxf(0.2126f * R + 0.7152f * G + 0.0722f * B, 0.000001f);
-    const float x = Y * 0.6f;
-    const float k = _fminf((x * (2.51f * x + 0.03f)) / (x * (2.43f * x + 0.59f) + 0.14f), 1.0f) / Y;
     return make_float3(ag_out(R * k), ag_out(G * k), ag_out(B * k));
 }
 `;
@@ -170,12 +197,12 @@ function cube(fn, title, size = 65) {
 
 const files = {
   cam: (group, ext) => `AutoGrade_CAM_${safe(lookup(group).key)}_to_DWG.${ext}`,
-  out: (ext) => `AutoGrade_DWG_to_Rec709_G22.${ext}`,
+  out: (ext, output = 'rec709_24') => `AutoGrade_DWG_to_${outputOf(output).file}.${ext}`,
 };
 const build = {
   camDctl, outDctl,
   camCube: (group) => cube(camToDI(group), `AutoGrade CAM>DWG ${group}`),
-  outCube: () => cube((rgb) => diToDisplay(rgb), 'AutoGrade DWG>709 Gamma 2.2'),
+  outCube: (output = 'rec709_24') => cube((rgb) => diToDisplay(rgb, output), `AutoGrade DWG>OUT ${outputOf(output).label}`),
 };
 
-module.exports = { GROUP_CST, CURVES, GAMUTS, supports, lookup, camToDI, diToDisplay, files, build };
+module.exports = { GROUP_CST, CURVES, GAMUTS, OUTPUTS, outputOf, supports, lookup, camToDI, diToDisplay, files, build };

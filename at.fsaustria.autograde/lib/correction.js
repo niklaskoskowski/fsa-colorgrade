@@ -51,6 +51,37 @@ function scopeAdjust(state, want, mode) {
   }
   const steps = [];
   const errMid = tMid - outMid;
+  if (state.space === 'linear') {
+    // EXP im Linear-Node: Belichtungsfehler in Blenden → Gain × 2^Fehler (exakt wie eine Blende), kein Offset
+    const errStops = stopsOf(want.mid) - stopsOf(state.sc.subj);
+    const maxEv = (state.dark ? mode.maxDarkExp : mode.maxExp) + 0.5;
+    // gemessene Wirkung: Blenden am Motiv pro Blende Gain (1 im Linear-Node, anders wenn der Node doch im Log ist)
+    let rate = state.r || 1;
+    if (state.prev && state.prev.wheels) {
+      const dG = Math.log2(w.gain / state.prev.wheels.gain);
+      if (Math.abs(dG) > 0.05) {
+        const rr = (stopsOf(state.sc.subj) - stopsOf(state.prev.sc.subj)) / dG;
+        if (rr > 0.2 && rr < 5) { rate = rr; learned = true; }
+      }
+    }
+    r = rate;
+    if (Math.abs(errStops) >= 0.2) {
+      const g2 = CM.clamp(w.gain * Math.pow(2, (errStops / rate) * 0.9), Math.pow(2, -maxEv), Math.pow(2, maxEv));
+      if (Math.abs(Math.log2(g2 / w.gain)) > 0.02) { steps.push(`Gain ${w.gain.toFixed(2)}→${g2.toFixed(2)} (${errStops > 0 ? '+' : '−'}${Math.abs(Math.log2(g2 / w.gain)).toFixed(2)} EV)`); w.gain = g2; }
+    } else {
+      // Belichtung sitzt → Schwarz per Kontrast um den festen Pivot
+      const pv = Number.isFinite(state.pivot) ? state.pivot : PIVOT_DI;
+      if (Math.abs(outBlack - tBlack) > 0.12 * S && outBlack < pv - 0.03 && tBlack < pv - 0.03) {
+        const f = CM.clamp((pv - tBlack) / (pv - outBlack), 0.8, 1.5);
+        if (Math.abs(f - 1) > 0.01 && con.slope * f <= mode.cMax * 1.3) {
+          con.offset = con.offset * f + pv * (1 - f); con.slope *= f;
+          steps.push(`Kontrast ×${f.toFixed(2)} um Pivot ${pv.toFixed(3)} (Schwarz ${outBlack > tBlack ? 'runter' : 'hoch'})`);
+        }
+      }
+    }
+    const changed = steps.length > 0;
+    return { wheels: w, contrast: con, r, learned, gainRate: true, changed, note: changed ? `Scopes: ${steps.join(', ')}` : 'Scopes ok' };
+  }
   if (state.dark) {
     // dunkle Szene: Abstand Schwarz→Mitte per Gain (wirkt ab 0), Schwarz per Offset
     let changed = false;
@@ -179,7 +210,18 @@ const dispOf = (x) => CM.sceneToDisplay(Math.max(CM.diDecode(x), 0));
  *   y = (gain · x + offset) ^ (1 / (1 + gamma))      gamma = gespeicherter Wert (Panel = ×4)
  * Gain/Gamma bekommen in Y, R, G, B denselben Wert (wie das Master-Rad) – Lift bleibt neutral.
  */
-const expMap = (x, e) => Math.pow(Math.max(x * e.gain + e.offset, 0), 1 / (1 + e.gamma));
+const expMapDI = (x, e) => Math.pow(Math.max(x * e.gain + e.offset, 0), 1 / (1 + e.gamma));
+/**
+ * EXP-Node im Gamma „Linear“ (Blueprint: Belichtung = Gain wie eine Blende, +1 Blende = ×2, kein Offset):
+ * DI → szenenlinear → × Gain (→ Gamma) → DI.
+ */
+const expMapLinear = (x, e) => {
+  let L = Math.max(CM.diDecode(x), 0) * e.gain;
+  if (e.gamma && L > 0) L = Math.pow(L, 1 / (1 + e.gamma));
+  return CM.diEncode(L + (e.offset || 0));
+};
+const expMap = (x, e) => (e.space === 'linear' ? expMapLinear(x, e) : expMapDI(x, e));
+const PIVOT_DI = 0.336; // 18 % Grau in DaVinci Intermediate
 
 /**
  * Reihenfolge des Coloristen für ganz dunkle Szenen – statt die Schatten (Lift) hochzuziehen:
@@ -209,30 +251,32 @@ const shifted = (d, ev) => CM.sceneToDisplay(CM.displayToScene(CM.clamp(d, 0.004
  * Kontrast-CDL: bildet (xs→ys, xm→xm, xh→yh) ab.
  * strict: nur Kontrast + Pivot (Slope/Offset). Sonst zusätzlich Power → Tiefen und Lichter getrennt.
  */
-function fitContrast(xs, xm, xh, ys, yh, strict, lim) {
-  // Mitte bleibt exakt; Slope (und optional Power) so wählen, dass Tiefen- und Lichter-Ziel
-  // möglichst gut getroffen werden, ohne dass die Tiefen hart auf Schwarz abreißen.
+function fitContrast(xs, xm, xh, ys, yh, strict, lim, pivot) {
+  // Slope (und optional Power) so wählen, dass Tiefen- und Lichter-Ziel möglichst gut getroffen werden,
+  // ohne dass die Tiefen hart auf Schwarz abreißen. pivot gesetzt (Blueprint: 0.336 = 18 % Grau): fester Pivot,
+  // die gesetzte Belichtung bleibt geschützt; sonst Pivot = Motiv.
+  const pv = Number.isFinite(pivot) ? pivot : xm;
   const powers = strict ? [1] : [0.8, 0.85, 0.9, 0.95, 1, 1.05, 1.1, 1.15, 1.2, 1.25];
   let best = null;
   for (const p of powers) {
-    const M = Math.pow(xm, 1 / p);
+    const M = Math.pow(pv, 1 / p);
     for (let i = 0; i <= 100; i++) {
       const sl = lim.cMin * 0.8 + ((lim.cMax * 1.2 - lim.cMin * 0.8) * i) / 100;
-      const o = M - sl * xm;
+      const o = M - sl * pv;
       if (sl * xs * 0.75 + o <= 0) continue; // Schwarz-Abriss zu nah an den Bildtiefen
-      const fs = Math.pow(Math.max(sl * xs + o, 0), p), fh = Math.pow(Math.max(sl * xh + o, 0), p);
-      const err = 2 * (fs - ys) ** 2 + (fh - yh) ** 2 + 0.002 * (p - 1) ** 2;
-      if (!best || err < best.err) best = { slope: sl, offset: o, power: p, pivot: xm, err };
+      const f = (x) => Math.pow(Math.max(sl * x + o, 0), p);
+      const err = 2 * (f(xs) - ys) ** 2 + (f(xh) - yh) ** 2 + (f(xm) - xm) ** 2 + 0.002 * (p - 1) ** 2;
+      if (!best || err < best.err) best = { slope: sl, offset: o, power: p, pivot: pv, err };
     }
   }
-  if (!best) return { slope: 1, offset: 0, power: 1, pivot: xm };
+  if (!best) return { slope: 1, offset: 0, power: 1, pivot: pv };
   delete best.err;
   return best;
 }
 
 /** Wendet eine Korrektur auf einen DI-Wert (DWG) an – für Tests, Vorschau und Simulation. */
 function applyToDI(rgb, c) {
-  const e = { gain: c.num.expGain ?? 1, offset: c.num.expOffset, gamma: c.num.expGamma ?? 0 };
+  const e = { space: c.num.expSpace || 'di', gain: c.num.expGain ?? 1, offset: c.num.expOffset, gamma: c.num.expGamma ?? 0 };
   let v = rgb.map((x) => expMap(x, e));
   v = v.map((x, i) => CM.diEncode(Math.max(CM.diDecode(x), 0) * c.num.balGain[i]));
   v = v.map((x) => Math.pow(Math.max(x * c.num.slope + c.num.offset, 0), c.num.power));
@@ -311,20 +355,39 @@ function computeCorrections(clips, s) {
     // Ausgefressene Fläche zählt erst ab 2 % des Bildes – einzelne Lichtquellen (Lampen, LEDs, Beamer) nicht
     const hotOf = (d99) => { let h = CM.clamp((d99 - 0.86) / 0.10, 0, 1); if (clipF > 0.02) h = Math.max(h, 0.85); return h; };
 
-    // Ganz dunkle Szene (Motiv ≥ 1 Blende unter Ziel, Lichtquellen egal) → EXP: Offset/Gain/Gamma, CONTRAST neutral
+    // EXP-Node: Gamma „Linear“ (Blueprint, Standard) → Belichtung nur über Gain = 2^Blenden; „di“ → alter Weg
+    const space = s.expNodeSpace === 'di' ? 'di' : 'linear';
+    const pivot = s.contrastPivotFixed === false ? undefined : (Number.isFinite(s.contrastPivot) ? s.contrastPivot : PIVOT_DI);
     const subjHi = Number.isFinite(m.subjHi) ? m.subjHi : p98;
-    const dark = s.darkSceneWheels !== false && dmRaw >= 1.0 && subjHi < 0.8;
-    let exp = { gain: 1, offset: dm * k * S, gamma: 0 }, sh99 = shifted(p99, dm * k), con;
-    if (dark) {
+    // Nacht/Low-Key: Motiv wirklich dunkel (< 15 %), nicht nur „etwas unterbelichtet“ (das macht der normale Weg)
+    const dark = s.darkSceneWheels !== false && dmRaw >= 1.0 && subjHi < 0.8 && subj < 0.15;
+    // Geclippte Fläche > 5 % („pinned“, flaches Plateau): Highlights nur mäßig, sonst graue Flächen statt Zeichnung
+    const pinned = clipF > 0.05;
+    let exp = space === 'linear' ? { space, gain: Math.pow(2, dm * k), offset: 0, gamma: 0 } : { space, gain: 1, offset: dm * k * S, gamma: 0 };
+    let sh99 = shifted(p99, dm * k), con, nightMid = null;
+    if (dark && space === 'linear') {
+      // Nacht / Low-Key: im unteren Drittel lassen, nicht auf Tageslicht strecken; bei Rauschen deckeln
+      nightMid = Math.min(T.exposureTarget, Number.isFinite(s.nightTarget) ? s.nightTarget : 0.24);
+      let need = CM.clamp(stopsOf(nightMid) - stopsOf(subj), 0, mode.maxDarkExp) * k;
+      const noisy = m.noise && m.noise.ok && Number.isFinite(m.noise.luma) && m.noise.luma >= (s.noiseLuma ?? 1.5);
+      if (noisy && need > 1.5) { need = 1.5; notes.push('Belichtung am Rauschboden gedeckelt (1.5 EV)'); }
+      exp = { space, gain: Math.pow(2, need), offset: 0, gamma: 0 };
+      sh99 = shifted(subjHi, need); // Highlights nur aus großen hellen Motivflächen, nicht aus Lichtpunkten
+      const as = expMap(x0[0], exp), am = expMap(x0[1], exp), ah = Math.max(expMap(diOf(subjHi), exp), am + 0.04);
+      const ysN = CM.clamp(diOf(T.blackTarget), 0.01, am - 0.03);
+      const yhN = CM.clamp(Math.min(ah, diOf(T.highlightTarget)), am + 0.02, 0.98);
+      con = fitContrast(Math.min(as, am - 0.04), am, ah, ysN, yhN, s.contrastMode !== 'fit', mode, pivot);
+      notes.push(`Nachtszene: +${need.toFixed(1)} EV über Gain ${exp.gain.toFixed(2)} (unteres Drittel, Ziel ${Math.round(nightMid * 100)} %), Schwarz über CONTRAST – kein Offset, kein Lift`);
+    } else if (dark) {
       const need = CM.clamp(dmRaw - mode.deadband * 0.5, 0, mode.maxDarkExp) * k;
       const d = darkSceneExp(x0[0], x0[1], diOf(subjHi), need, T, mode, k, hotOf);
-      exp = { gain: d.gain, offset: d.offset, gamma: d.gamma };
+      exp = { space, gain: d.gain, offset: d.offset, gamma: d.gamma };
       // Highlights-Regler aus den Motiv-Lichtern nach dem Gain (große helle Flächen wie eine Leinwand), nicht aus Lichtpunkten
       sh99 = dispOf(diOf(subjHi) * d.gain + d.offset);
       con = { slope: 1, offset: 0, power: 1, pivot: expMap(x0[1], exp) };
       notes.push(`Dunkle Szene: +${need.toFixed(1)} EV – Offset ${(exp.offset / S).toFixed(2)} EV (Schwarz), Gain ${exp.gain.toFixed(2)}, Gamma ${(exp.gamma * 4).toFixed(3)} – Lift unverändert`);
     } else {
-      con = fitContrast(xs, xm, xh, ys, yh, s.contrastMode === 'pivot', mode);
+      con = fitContrast(xs, xm, xh, ys, yh, s.contrastMode !== 'fit', mode, pivot);
     }
 
     // BAL – Weißabgleich + Hautton (linear)
@@ -376,7 +439,8 @@ function computeCorrections(clips, s) {
       // Highlights-Regler (sichtbar, von Hand änderbar → kräftiger). Felix: heißes Außenbild ≈ −50.
       const hot = hotOf(sh99);
       const hMax = (Number.isFinite(s.highlightsMax) ? s.highlightsMax : 70) * (s.mode === 'voll' ? 1.25 : 1);
-      const slider = -Math.min(100, Math.round((hot * hMax * k) / 5) * 5);
+      let slider = -Math.min(100, Math.round((hot * hMax * k) / 5) * 5);
+      if (pinned && slider < -35) { slider = -35; notes.push('große geclippte Fläche – Highlights nur mäßig'); }
       if (a > 0 || slider < 0) {
         const knee = Math.round(CM.clamp(diOf(subj) + 0.17, 0.45, 0.6) * 50) / 50;
         hl = { knee, amount: a, slider };
@@ -387,15 +451,21 @@ function computeCorrections(clips, s) {
     const f = (v) => (Math.abs(v) < 5e-7 ? 0 : v).toFixed(6);
     const tri = (v) => `${f(v)} ${f(v)} ${f(v)}`;
     const num = {
-      expOffset: exp.offset, expGain: exp.gain, expGamma: exp.gamma,
+      expSpace: space, expOffset: exp.offset, expGain: exp.gain, expGamma: exp.gamma,
       balGain: g.map((v) => Math.pow(2, v)), slope: con.slope, offset: con.offset, power: con.power, sat,
     };
     const expPow = 1 / (1 + exp.gamma);
     out.set(c.id, {
-      exposureStops: +((dark ? expMap(x0[1], exp) - x0[1] : exp.offset) / S).toFixed(3),
+      exposureStops: +((expMap(x0[1], exp) - x0[1]) / S).toFixed(3),
       dark,
       // Ziel für die Scope-Prüfung (Display): Motiv mit Stärke k Richtung Ziel, Schwarz auf den Schwarzpunkt
-      scopeWant: { mid: +dispOf(CM.lerp(x0[1], diOf(T.exposureTarget), k)).toFixed(4), black: T.blackTarget },
+      // Ziel der Scope-Prüfung = geplantes Ergebnis (EXP + CONTRAST nach Modell, inkl. Stärke und Grenzen) –
+      // die Prüfung korrigiert nur, wo Resolve anders reagiert als das Modell, nicht die Absicht
+      scopeWant: {
+        mid: +dispOf(Math.pow(Math.max(con.slope * expMap(x0[1], exp) + con.offset, 0), con.power)).toFixed(4),
+        black: T.blackTarget,
+      },
+      expSpace: space, pivot: con.pivot,
       // EXP als Wheels: Offset (DI-Signal), Gain und Gamma (gespeichert) – alle Kanäle gleich
       expWheels: { offset: +exp.offset.toFixed(6), gain: +exp.gain.toFixed(5), gamma: +exp.gamma.toFixed(5) },
       shadowStops: +(ds * k).toFixed(3), highlightStops: +(dh * k).toFixed(3),
@@ -409,7 +479,12 @@ function computeCorrections(clips, s) {
         bal: { ...IDENTITY_CDL, Slope: num.balGain.map(f).join(' ') },
         contrast: { Slope: tri(con.slope), Offset: tri(con.offset), Power: tri(con.power), Saturation: '1' },
         // Kompaktmodus (kein Node-Baum): alles in einem Node. Balance als Log-Offset (= Gain in linear).
-        compact: {
+        // Kompaktmodus: ein Node im Timeline-Raum (DI) → Belichtung dort als Offset-Äquivalent
+        compact: space === 'linear' ? {
+          Slope: tri(con.slope),
+          Offset: g.map((v) => f(con.slope * (Math.log2(exp.gain) * S + v * S) + con.offset)).join(' '),
+          Power: tri(con.power), Saturation: f(sat),
+        } : {
           Slope: tri(con.slope * exp.gain),
           Offset: g.map((v) => f(con.slope * (exp.offset + v * S) + con.offset)).join(' '),
           Power: tri(con.power * expPow), Saturation: f(sat),
@@ -423,5 +498,5 @@ function computeCorrections(clips, s) {
 
 module.exports = {
   MODES, DEFAULT_TARGETS, IDENTITY_CDL, CHECK_DEFAULTS, computeCorrections, skinGains, normalizeGains, fitContrast, applyToDI,
-  assessClip, nrRecommendation, highlightCurve, highlightCube, highlightFileName, expMap, darkSceneExp, scopeAdjust,
+  assessClip, nrRecommendation, highlightCurve, highlightCube, highlightFileName, expMap, darkSceneExp, scopeAdjust, PIVOT_DI,
 };

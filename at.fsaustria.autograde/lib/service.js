@@ -751,13 +751,14 @@ async function applyCorrections(opts = {}) {
           if (!sameExp && settings.scopeCheck !== false && decodeImage) {
             const mode = MODES[settings.mode] || MODES.konservativ;
             let nodesNow = res.raw ? DRX.listNodes(res.raw) : null, sc = null;
-            let stS = { wheels: { ...r.expWheels }, contrast: { slope: r.num.slope, offset: r.num.offset, power: r.num.power }, dark: r.dark };
+            const scopeCtx = { dark: r.dark, space: r.expSpace, pivot: r.pivot };
+            let stS = { wheels: { ...r.expWheels }, contrast: { slope: r.num.slope, offset: r.num.offset, power: r.num.power }, ...scopeCtx };
             for (let round = 0; round < 5; round++) {
               sc = await measureGraded(c, t, settings, fpsA, nodesNow);
               if (!sc || round === 4) break;
               stS.sc = sc;
               const adj = scopeAdjust(stS, r.scopeWant, mode);
-              if (!adj.changed) break;
+              if (!adj.changed) { notes.push(round === 0 ? 'Scopes geprüft: ok' : 'Scopes geprüft: im Ziel'); break; }
               const wheelsChanged = ['offset', 'gain', 'gamma'].some((k2) => Math.abs(adj.wheels[k2] - stS.wheels[k2]) > 1e-6);
               if (wheelsChanged) {
                 const pr = await patchClipGrade(c, t, [DRX.expWheelEdit(label(settings, 'exp'), adj.wheels, hlVal, settings.sliderCalib)], fpsA);
@@ -770,7 +771,7 @@ async function applyCorrections(opts = {}) {
                 r.cdl.contrast = { Slope: tri6(adj.contrast.slope), Offset: tri6(adj.contrast.offset), Power: tri6(adj.contrast.power), Saturation: '1' };
                 await R.setCDL(t.item, nodeIdx(t, settings, 'contrast'), r.cdl.contrast);
               }
-              if (adj.learned && Math.abs(Math.log(adj.r)) > 0.1) {
+              if (adj.learned && !adj.gainRate && Math.abs(Math.log(adj.r)) > 0.1) {
                 // Offset wirkt anders als angenommen → ab sofort umrechnen (auch für die nächsten Clips) und merken
                 const k0 = (settings.sliderCalib && settings.sliderCalib.offsetPerStored) || DRX.OFFSET_SIGNAL_PER_STORED;
                 settings.sliderCalib = { ...(settings.sliderCalib || {}), offsetPerStored: +(k0 * adj.r).toFixed(5), learnedAt: new Date().toISOString() };
@@ -781,7 +782,7 @@ async function applyCorrections(opts = {}) {
                 adj.r = 1;
               }
               notes.push(adj.note);
-              stS = { prev: { sc, wheels: stS.wheels }, wheels: adj.wheels, contrast: adj.contrast, dark: r.dark, r: adj.r };
+              stS = { prev: { sc, wheels: stS.wheels }, wheels: adj.wheels, contrast: adj.contrast, ...scopeCtx, r: adj.r };
             }
             st.slider.exp = stS.wheels;
             if (sc) st.scope = { black: +sc.p02.toFixed(3), mid: +sc.subj.toFixed(3), white: +(sc.subjHi ?? sc.p99).toFixed(3), top: +sc.p99.toFixed(3), want: r.scopeWant };
@@ -1094,25 +1095,64 @@ async function applyTemplate(ids, force) {
  * Setzt eine Transformation auf Node 1 eines Gruppen-Graphen: zuerst als DCTL (exakt), sonst als 3D-LUT.
  * Fasst Nodes nicht an, die schon etwas Fremdes enthalten (z. B. einen echten CST-Effekt).
  */
-async function fillGroupGraph(graph, dir, dctlName, dctlText, cubeName, cubeText) {
+async function fillGroupGraph(graph, dir, dctlName, dctlText, cubeName, cubeText, replace) {
   if (!graph) return 'kein Graph';
   const n = (await R.tryCall(graph, 'GetNumNodes')) || 0;
   if (n < 1) return 'kein Node vorhanden';
   const curLut = String((await R.tryCall(graph, 'GetLUT', 1)) || '');
   const tools = R.toArray(await R.tryCall(graph, 'GetToolsInNode', 1)).filter((t) => !/lut/i.test(String(t)));
-  if (/AutoGrade_/.test(curLut)) return /\.dctl$/i.test(curLut) ? 'DCTL' : '3D-LUT';
+  const base = (f) => path.basename(String(f)).replace(/\.(dctl|cube)$/i, '');
+  // eigene Datei für einen anderen Zweck (z. B. andere Ausgabe) → austauschen; fremde Nodes bleiben
+  const ours = /AutoGrade_/.test(curLut);
+  const stale = ours && replace && replace.test(curLut) && base(curLut) !== base(dctlName);
+  if (ours && !stale) return /\.dctl$/i.test(curLut) ? 'DCTL' : '3D-LUT';
+  if (!stale && (n > 1 || curLut || tools.length)) return 'vorhanden (nicht verändert)';
   if (n > 1 || curLut || tools.length) return 'vorhanden (nicht verändert)';
   const tryFile = async (name, text) => {
     const file = path.join(dir, name);
     if (!fs.existsSync(file)) fs.writeFileSync(file, text());
     return file;
   };
-  const check = async () => /AutoGrade_/.test(String((await R.tryCall(graph, 'GetLUT', 1)) || ''));
+  const check = async () => { const l = String((await R.tryCall(graph, 'GetLUT', 1)) || ''); return /AutoGrade_/.test(l) && base(l) === base(dctlName); };
   const dctl = await tryFile(dctlName, dctlText);
   if ((await R.tryCall(graph, 'SetLUT', 1, dctl)) && (await check())) return 'DCTL';
   const cube = await tryFile(cubeName, cubeText);
   if ((await R.tryCall(graph, 'SetLUT', 1, cube)) && (await check())) return '3D-LUT';
   return 'fehlgeschlagen';
+}
+
+/**
+ * Ausgabe-Farbraum umschalten (Rec.709 2.4 / 2.2, DCI-P3): Post-Clip aller Gruppen, die AutoGrade befüllt hat,
+ * bekommt die neue Transformation; fremde/handgebaute CSTs bleiben. Bei RCM: Projekt-Ausgabefarbraum.
+ */
+async function applyOutput(output) {
+  if (!CST.OUTPUTS[output]) throw new Error(`Unbekannte Ausgabe: ${output}`);
+  store.saveSettings({ outputTransform: output });
+  const { c, settings } = await load();
+  const o = CST.outputOf(output);
+  const report = [];
+  if (settings.pipeline !== 'groups') {
+    await R.tryCall(c.project, 'SetSetting', 'colorSpaceOutput', o.rcm);
+    const have = await R.tryCall(c.project, 'GetSetting', 'colorSpaceOutput');
+    return { output, rcm: { want: o.rcm, have, ok: String(have) === o.rcm }, groups: report };
+  }
+  const dir = path.join(settings.lutDir, 'CST');
+  try { store.ensureDir(dir); } catch (e) { throw new Error(`LUT-Ordner nicht beschreibbar (${dir}). setup.sh ausführen. ${e.message}`); }
+  const f = path.join(dir, CST.files.out('dctl', output));
+  if (!fs.existsSync(f)) fs.writeFileSync(f, CST.build.outDctl(output));
+  await R.tryCall(c.project, 'RefreshLUTList');
+  const back = await R.switchPage('color');
+  try {
+    for (const [name, g] of await groupMap(c.project)) {
+      const post = await fillGroupGraph(await R.tryCall(g, 'GetPostClipNodeGraph'), dir, CST.files.out('dctl', output), () => CST.build.outDctl(output),
+        CST.files.out('cube', output), () => CST.build.outCube(output), /AutoGrade_DWG_to_/);
+      report.push({ name: (await R.tryCall(g, 'GetName')) || name, post });
+    }
+  } finally {
+    await back();
+  }
+  // Messungen bleiben gültig (szenenbezogen); die Scope-Prüfung misst beim nächsten Anwenden die neue Ausgabe
+  return { output, groups: report };
 }
 
 /**
@@ -1137,8 +1177,9 @@ async function autoSetup() {
     const f = path.join(dir, CST.files.cam(name, 'dctl'));
     if (!fs.existsSync(f)) fs.writeFileSync(f, CST.build.camDctl(name));
   }
-  const outF = path.join(dir, CST.files.out('dctl'));
-  if (!fs.existsSync(outF)) fs.writeFileSync(outF, CST.build.outDctl());
+  const out = settings.outputTransform;
+  const outF = path.join(dir, CST.files.out('dctl', out));
+  if (!fs.existsSync(outF)) fs.writeFileSync(outF, CST.build.outDctl(out));
   await R.tryCall(c.project, 'RefreshLUTList');
 
   const back = await R.switchPage('color');
@@ -1156,8 +1197,8 @@ async function autoSetup() {
         ? await fillGroupGraph(await R.tryCall(g, 'GetPreClipNodeGraph'), dir, CST.files.cam(name, 'dctl'), () => CST.build.camDctl(name),
           CST.files.cam(name, 'cube'), () => CST.build.camCube(name))
         : 'keine Formel hinterlegt – CST von Hand';
-      const post = await fillGroupGraph(await R.tryCall(g, 'GetPostClipNodeGraph'), dir, CST.files.out('dctl'), () => CST.build.outDctl(),
-        CST.files.out('cube'), () => CST.build.outCube());
+      const post = await fillGroupGraph(await R.tryCall(g, 'GetPostClipNodeGraph'), dir, CST.files.out('dctl', out), () => CST.build.outDctl(out),
+        CST.files.out('cube', out), () => CST.build.outCube(out), /AutoGrade_DWG_to_/);
       report.push({ name, created, pre, post });
     }
   } finally {
@@ -1254,18 +1295,22 @@ const PROJECT_KEYS = [
 const RECOMMENDED = {
   rcm: [
     ['colorScienceMode', 'davinciYRGBColorManagedv2'], ['rcmPresetMode', 'Custom'], ['separateColorSpaceAndGamma', '0'],
-    ['colorSpaceTimeline', 'DaVinci WG/Intermediate'], ['colorSpaceOutput', 'Rec.709 Gamma 2.4'],
+    ['colorSpaceTimeline', 'DaVinci WG/Intermediate'], ['colorSpaceOutput', null],
     ['inputDRT', 'DaVinci'], ['outputDRT', 'DaVinci'],
   ],
   // Ohne RCM bestimmt der Timeline-Farbraum, wie "Gamma: Linear" (BAL) und "HSV" (SAT) im Node rechnen.
   groups: [['colorScienceMode', 'davinciYRGB'], ['colorSpaceTimeline', 'DaVinci WG/Intermediate']],
 };
 
+/** Empfohlene Projektwerte; der Ausgabefarbraum folgt dem Ausgabe-Schalter. */
+const recommended = (settings) => RECOMMENDED[settings.pipeline === 'groups' ? 'groups' : 'rcm']
+  .map(([k, v]) => [k, v ?? CST.outputOf(settings.outputTransform).rcm]);
+
 async function checkProject() {
   const { c, settings } = await load();
   const values = {};
   for (const k of PROJECT_KEYS) values[k] = await R.tryCall(c.project, 'GetSetting', k);
-  const checks = RECOMMENDED[settings.pipeline === 'groups' ? 'groups' : 'rcm']
+  const checks = recommended(settings)
     .map(([k, v]) => ({ key: k, want: v, have: values[k], ok: String(values[k]) === v }));
   const groups = [];
   for (const [, g] of await groupMap(c.project)) {
@@ -1283,7 +1328,7 @@ async function checkProject() {
 async function fixProject() {
   const { c, settings } = await load();
   const results = [];
-  for (const [k, v] of RECOMMENDED[settings.pipeline === 'groups' ? 'groups' : 'rcm']) {
+  for (const [k, v] of recommended(settings)) {
     const before = await R.tryCall(c.project, 'GetSetting', k);
     if (String(before) === v) { results.push({ key: k, ok: true, have: before }); continue; }
     await R.tryCall(c.project, 'SetSetting', k, v);
@@ -1393,15 +1438,27 @@ async function testSliders() {
         return pts.length ? pts : null;
       };
       const gp = await probe({ offset: 0, gain: 1.2, gamma: 0 }, 'gain');
-      const ratio = gp ? gp.reduce((a2, [x, fx]) => a2 + fx / x, 0) / gp.length : null;
-      const linear = ratio != null && Math.abs(ratio - 1.2) < 0.04;
-      step('Gain 1.20 (alle 4 gleich) wirkt ×1.20', linear, ratio != null ? +ratio.toFixed(3) : 'nicht messbar');
+      // Gamma des EXP-Nodes erkennen: Linear → gleichmäßige Verschiebung um log2(1.2) Blenden (im DI konstant),
+      // Log (DI) → Multiplikation ×1.2 (Verschiebung wächst mit der Helligkeit)
+      let linear = false;
+      if (gp && gp.length >= 2) {
+        const lo = gp[0], hi = gp[gp.length - 1];
+        const dLo = lo[1] - lo[0], dHi = hi[1] - hi[0];
+        const growth = dLo > 1e-4 ? dHi / dLo : null; // Linear ≈ 1, Log ≈ hi/lo
+        const evMid = ((dLo + dHi) / 2) / 0.07329248; // Blenden
+        const space = growth != null && growth < 1.25 && Math.abs(evMid - Math.log2(1.2)) < 0.08 ? 'linear'
+          : growth != null && Math.abs(growth - hi[0] / lo[0]) < 0.25 ? 'di' : null;
+        step('EXP-Node: Gamma erkannt', !!space, space ? { gamma: space === 'linear' ? 'Linear (Blueprint)' : 'Log / DaVinci Intermediate', blenden: +evMid.toFixed(3), wachstum: +growth.toFixed(2) } : 'unklar');
+        if (space) { store.saveSettings({ expNodeSpace: space }); rep.expNodeSpace = space; }
+        linear = space === 'di' && Math.abs(gp.reduce((a2, [x, fx]) => a2 + fx / x, 0) / gp.length - 1.2) < 0.04;
+        if (space === 'linear') step('Gain 1.20 (alle 4 gleich) wirkt wie +0.26 Blenden', Math.abs(evMid - 0.263) < 0.06, +evMid.toFixed(3));
+      } else step('EXP-Node: Gamma erkannt', false, 'nicht messbar');
       const STORED = 0.3;
       const op = await probe({ offset: STORED, gain: 1, gamma: 0 }, 'offset');
       const delta = op ? op.reduce((a2, [x, fx]) => a2 + (fx - x), 0) / op.length : null;
       const kOff = delta != null ? delta / STORED : null;
       const plausible = kOff != null && kOff > 0.05 && kOff < 0.6;
-      step('Offset-Rad: Wirkung pro Einheit', plausible, kOff != null ? { gemessen: +kOff.toFixed(4), standard: +DRX.OFFSET_SIGNAL_PER_STORED.toFixed(4) } : 'nicht messbar');
+      if (rep.expNodeSpace !== 'linear') step('Offset-Rad: Wirkung pro Einheit', plausible, kOff != null ? { gemessen: +kOff.toFixed(4), standard: +DRX.OFFSET_SIGNAL_PER_STORED.toFixed(4) } : 'nicht messbar');
       if (linear && plausible) {
         const cur = store.loadSettings().sliderCalib || {};
         store.saveSettings({ sliderCalib: { ...cur, offsetPerStored: +kOff.toFixed(5), at: new Date().toISOString(), resolve: rep.version } });
@@ -1427,5 +1484,5 @@ module.exports = {
   PROXY_DIR, STILL_DIR, setProgressSink, setImageDecoder, cancel, frameToTc,
   scan, prepareAnalysis, saveMeasurements, applyCorrections, applyLook, setAutoEnabled,
   createTemplate, applyTemplate, autoSetup, restoreOriginal, listGalleryStills, useGalleryStill, useTemplateFile, findTemplateInGallery, resetClip, setLocked, setCamera, forgetAnalysis,
-  checkProject, fixProject, dumpCurrentClip, getSettings, saveSettings, testSliders,
+  checkProject, fixProject, dumpCurrentClip, getSettings, saveSettings, testSliders, applyOutput,
 };

@@ -93,26 +93,27 @@ Format und Parameter-IDs: Reverse-Engineering von [davinci-resolve-mcp](https://
 
 *Diagnose → Update* (oder das orange **⬆ Update** oben) holt den neuesten Stand von `main` direkt aus GitHub und installiert ihn in den Plugin-Ordner; danach Plugin-Fenster neu öffnen. `setup.sh` übergibt den Plugin-Ordner dafür dem Benutzer – bestehende Installationen **einmal** neu mit `./setup.sh` installieren. Im Entwicklermodus (`--link`) stattdessen `git pull`.
 
-## Ganz dunkle Szenen
+## Belichtung (EXP) nach dem Blueprint
 
-Liegt das Motiv mindestens eine Blende unter dem Ziel (Lichtquellen wie Lampen, LEDs, Beamer zählen nicht), zieht AutoGrade **nicht** die Schatten (Lift) hoch, sondern arbeitet im EXP-Node in dieser Reihenfolge:
-1. **Offset** – Schwarz exakt auf den Schwarzpunkt,
-2. **Gain** – trägt die Mitten (kann bei sehr dunklem Material deutlich über 2 liegen),
-3. **Highlights** – was der Gain ins Clipping schiebt (große helle Flächen, nicht einzelne Lichtpunkte),
-4. **Gain** nachziehen,
-5. **Gamma** – Mitten dezent (max. 0.05, „Voll“ 0.08).
+Der EXP-Node steht auf Gamma **Linear**. Belichtung = **Gain** wie eine Blende (+1 Blende = ×2), **kein Offset** im Log-Raum – ein Offset hebt dort das Schwarz (milchig). Gain bekommt Y = R = G = B, Lift bleibt neutral. Das Schwarz setzt der CONTRAST-Node: Kontrast um den festen **Pivot 0.336** (18 % Grau in DaVinci Intermediate).
 
-Warum Gain statt Offset: In DaVinci Intermediate liegen sehr dunkle Werte im linearen Fuß der Kurve. Ein Offset hebt dort das Schwarz relativ viel stärker als die Mitten – das Bild wird milchig. Gain skaliert ab 0 und lässt das Schwarz unten.
+Der Selbsttest (*Diagnose → Regler-Zugriff*) erkennt, ob der EXP-Node wirklich auf Linear steht, und stellt *Einstellungen → Regeln → EXP-Node* passend ein. Ein EXP-Node im Log (DI) wird weiter unterstützt (alter Weg mit Offset).
 
-Im Regler-Modus steht EXP als echte Wheel-Werte im Panel: Offset R=G=B, **Gain und Gamma mit allen 4 Werten gleich (Y R G B)** – wie mit dem Master-Rad, unabhängig von Lum Mix. Lift bleibt neutral. Abschaltbar unter *Einstellungen → Tonwerte*.
+## Nachtszenen / Low-Key
+
+Motiv wirklich dunkel (unter 15 %, Lichtquellen wie Lampen, LEDs, Beamer zählen nicht): Signal im **unteren Drittel** lassen, nicht auf Tageslicht strecken (Ziel einstellbar, Standard 24 %). Belichtung nur über Gain; bei Rauschen bei **+1.5 Blenden gedeckelt**. Schwarz über CONTRAST. Highlights nur, wenn große helle Flächen (z. B. Leinwand) ins Clipping laufen – nie wegen einzelner Lichtpunkte; bei großen flach geclippten Flächen (> 5 %) höchstens −35.
+
+## Ausgabe
+
+*Einstellungen → Farb-Pipeline → Ausgabe*: **Rec.709 · Gamma 2.4** (Standard), **Rec.709 · Gamma 2.2** (Web/LCD), **DCI-P3 · Gamma 2.6** (Kino, DCI-Weiß per Bradford angepasst – Grau bleibt neutral). Umschalten tauscht den Post-Clip aller Gruppen, die AutoGrade befüllt hat; eigene CSTs bleiben. Bei RCM wird der Projekt-Ausgabefarbraum gesetzt und zurückgelesen. Messmodell und Scope-Ziele folgen der Ausgabe.
 
 ## Scopes prüfen
 
 Nach dem Schreiben misst AutoGrade das **fertige Bild** – ein Still inklusive Post-Clip, so wie die Scopes es zeigen (Nodes nach SAT, z. B. LOOK, kurz aus) – und führt nach, bis Schwarz und Mitten stimmen (bis zu 4 Runden):
-- Belichtung: normale Szene über den EXP-Offset, dunkle Szene über den EXP-Gain,
-- Schwarz: dunkle Szene über den EXP-Offset, sonst über CONTRAST (Kontrast um das Motiv).
+- Belichtung: über den EXP-Gain (Fehler in Blenden → Gain × 2^Fehler),
+- Schwarz: über CONTRAST (Kontrast um Pivot 0.336), erst wenn die Belichtung sitzt.
 
-Dabei lernt AutoGrade, wie stark das Offset-Rad in eurem Resolve wirklich wirkt, und rechnet ab dann damit (auch für die folgenden Clips). Die gemessenen Werte stehen pro Clip in der Liste („Scopes: Schwarz · Mitte · Weiß“). Kostet pro Clip ein paar Stills und Grade-Exporte.
+Ziel ist das geplante Ergebnis (inkl. Stärke und Grenzen) – die Prüfung korrigiert, wo Resolve anders reagiert als das Modell. Dabei misst sie, wie stark der Gain wirklich wirkt; steht der EXP-Node doch im Log, trifft sie trotzdem (Sekanten-Schritt). Die gemessenen Werte stehen pro Clip in der Liste („Scopes: Schwarz · Mitte · Weiß“). Kostet pro Clip ein paar Stills und Grade-Exporte.
 
 ## Sättigung
 

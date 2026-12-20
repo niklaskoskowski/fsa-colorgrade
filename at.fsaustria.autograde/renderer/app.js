@@ -15,6 +15,7 @@ const FLAG_LABEL = {
   cst: 'CST unplausibel', cstFallback: 'Rec.709-Fallback', eightBit: '8 Bit', noise: 'Rauschen',
   dynamic: 'Lichtsprung', drift: 'WB-Drift', highlights: 'Highlights', nrApplied: 'NR gesetzt',
 };
+const OUTPUT_LABEL = { rec709_24: 'Rec.709 · Gamma 2.4', rec709_22: 'Rec.709 · Gamma 2.2', p3dci: 'DCI-P3 · Gamma 2.6' };
 const PROBLEM_STATUS = ['check', 'dynamic', 'drift', 'unknown', 'nogroup', 'error'];
 const isProblem = (it) => PROBLEM_STATUS.includes(it.status) || (it.flags || []).some((f) => f.level === 'problem');
 
@@ -123,7 +124,7 @@ function renderGuide(d) {
   $('#state1').innerHTML = !groupsMode
     ? 'Pipeline RCM – keine Color Groups nötig. Projektwerte unter <b>Diagnose</b> prüfen.'
     : setupDone
-      ? `✓ Alle Color Groups vorhanden. Node-Baum: <b>${d.templatePath ? esc(d.templatePath.split('/').pop()) : 'keiner – Kompaktmodus'}</b>.`
+      ? `✓ Alle Color Groups vorhanden. Node-Baum: <b>${d.templatePath ? esc(d.templatePath.split('/').pop()) : 'keiner – Kompaktmodus'}</b>. Ausgabe: <b>${esc(OUTPUT_LABEL[app.settings?.outputTransform] || 'Rec.709 · Gamma 2.4')}</b>.`
       : `<b>${absent.length || (d.missingGroups || []).length} Color Groups fehlen</b> (${esc([...new Set([...(d.missingGroups || []), ...absent])].slice(0, 6).join(', '))}${absent.length > 6 ? ' …' : ''}).`;
   $('#state2').innerHTML = !items.length ? 'Keine Clips in der Timeline.'
     : pending ? `<b>${pending} Clips offen</b> · ${analyzed} schon gemessen.` : `✓ Alle ${analyzed} Clips gemessen und korrigiert.`;
@@ -418,7 +419,7 @@ function fillSettings() {
   });
   $$('#segMode button').forEach((b) => b.classList.toggle('active', b.dataset.v === s.mode));
   $$('#segWb button').forEach((b) => b.classList.toggle('active', b.dataset.v === s.wbMode));
-  for (const [id, key] of [['#segPipeline', 'pipeline'], ['#segContrast', 'contrastMode'], ['#segSat', 'satMethod'], ['#segSlider', 'sliderMode']]) {
+  for (const [id, key] of [['#segPipeline', 'pipeline'], ['#segContrast', 'contrastMode'], ['#segSat', 'satMethod'], ['#segSlider', 'sliderMode'], ['#segExpSpace', 'expNodeSpace'], ['#segOutput', 'outputTransform']]) {
     $$(`${id} button`).forEach((b) => b.classList.toggle('active', b.dataset.v === s[key]));
   }
   $$('[data-node]').forEach((el) => { el.value = s.nodes[el.dataset.node] || ''; });
@@ -608,7 +609,7 @@ function bind() {
     const v = el.type === 'checkbox' ? el.checked : Number(el.value);
     if (el.type !== 'checkbox' && !Number.isFinite(v)) return;
     const recompute = ['exposureTarget', 'blackTarget', 'highlightTarget', 'deadbandStops', 'wbNeutralBlend', 'skinWeight', 'satMatch', 'satTarget',
-      'highlightRolloff', 'highlightsMax', 'darkSceneWheels', 'scopeCheck', 'cstNeonFrac', 'cstColorClipFrac', 'cstCastLog2', 'noiseLuma', 'noiseChroma', 'cstFallback'].includes(el.dataset.key);
+      'highlightRolloff', 'highlightsMax', 'darkSceneWheels', 'scopeCheck', 'nightTarget', 'cstNeonFrac', 'cstColorClipFrac', 'cstCastLog2', 'noiseLuma', 'noiseChroma', 'cstFallback'].includes(el.dataset.key);
     saveSettings({ [el.dataset.key]: v }, recompute);
   }));
   $('#btnProfilesSave').addEventListener('click', async () => {
@@ -673,6 +674,27 @@ function bind() {
     });
   });
   $('#btnSliderTest').addEventListener('click', () => task('Selbsttest Regler …', async () => renderSliderTest(await api('testSliders'))));
+  $('#segOutput').addEventListener('click', async (e) => {
+    const v = e.target.dataset?.v; if (!v) return;
+    $$('#segOutput button').forEach((b) => b.classList.toggle('active', b.dataset.v === v));
+    await task('Stelle Ausgabe um …', async () => {
+      const r = await api('applyOutput', v);
+      app.settings = await api('getSettings');
+      if (r.rcm) toast(r.rcm.ok ? `Projekt-Ausgabe: ${r.rcm.have}` : `Projekt-Ausgabe nicht übernommen (ist: ${r.rcm.have}, soll: ${r.rcm.want})`, !r.rcm.ok);
+      else {
+        const changed = r.groups.filter((g) => /DCTL|3D-LUT/.test(g.post)).length;
+        const kept = r.groups.filter((g) => /vorhanden/.test(g.post)).length;
+        r.groups.forEach((g) => log(`Ausgabe · ${g.name}: ${g.post}`));
+        toast(`Ausgabe ${OUTPUT_LABEL[v]}: ${changed} Gruppen umgestellt${kept ? `, ${kept} mit eigenem CST unverändert` : ''}. Die Scope-Prüfung misst beim nächsten Anwenden die neue Ausgabe.`);
+      }
+      await rescan();
+    });
+  });
+  $('#segExpSpace').addEventListener('click', async (e) => {
+    const v = e.target.dataset?.v; if (!v) return;
+    $$('#segExpSpace button').forEach((b) => b.classList.toggle('active', b.dataset.v === v));
+    await saveSettings({ expNodeSpace: v }, true);
+  });
   $('#segSlider').addEventListener('click', async (e) => {
     const v = e.target.dataset?.v; if (!v) return;
     $$('#segSlider button').forEach((b) => b.classList.toggle('active', b.dataset.v === v));

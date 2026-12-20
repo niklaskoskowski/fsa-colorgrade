@@ -132,6 +132,7 @@ function registerIpc() {
   handle('fixProject', () => service.fixProject());
   handle('dumpCurrentClip', () => service.dumpCurrentClip());
   handle('testSliders', () => service.testSliders());
+  handle('applyOutput', (output) => service.applyOutput(output));
   handle('checkUpdate', () => {
     const s = service.getSettings();
     return updater.check(PLUGIN_DIR, s.updateRepo, s.updateBranch);

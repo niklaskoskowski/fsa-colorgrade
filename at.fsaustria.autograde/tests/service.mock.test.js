@@ -177,7 +177,7 @@ R.renderProxy = async (_p, _t, o) => {
   assert.strictEqual(rep['C-Log2'].pre, 'vorhanden (nicht verändert)');
   assert.strictEqual(groups[0].pre.luts[1], 'Felix/eigener_CST.cube');
   assert(/AutoGrade_CAM_C-Log3_to_DWG\.dctl$/.test(groups[1].pre.luts[1]));
-  assert(/AutoGrade_DWG_to_Rec709_G22\.dctl$/.test(groups[1].post.luts[1]));
+  assert(/AutoGrade_DWG_to_Rec709_G24\.dctl$/.test(groups[1].post.luts[1]));
   assert(fs.readFileSync(groups.find((g) => g.name === 'RWG').pre.luts[1], 'utf8').includes('__DEVICE__ float3 transform'));
   assert.strictEqual(ps.colorSpaceTimeline, 'DaVinci WG/Intermediate');
   assert.strictEqual(items[3].group.name, 'RWG');
@@ -253,8 +253,9 @@ R.renderProxy = async (_p, _t, o) => {
   assert.strictEqual(by().i1.status, 'ok');
   assert.strictEqual(by().i3.status, 'dynamic');
   const c1 = items[0].cdl;
-  assert(+c1['2'].Offset.split(' ')[0] > 0, 'EXP: Offset');
-  assert(c1['2'].Slope.split(' ').every((v) => +v === 1), 'EXP (normale Szene): kein Gain');
+  // EXP im Linear-Node (Blueprint): Belichtung nur über Gain (Slope), kein Offset, alle Kanäle gleich
+  assert(+c1['2'].Slope.split(' ')[0] > 1 && new Set(c1['2'].Slope.split(' ')).size === 1, 'EXP: Gain');
+  assert(c1['2'].Offset.split(' ').every((v) => +v === 0), 'EXP: kein Offset');
   assert(c1['3'].Slope !== '1 1 1' && c1['3'].Offset === '0 0 0', 'BAL: nur Gain');
   assert(new Set(c1['4'].Slope.split(' ')).size === 1, 'CONTRAST: farbneutral');
   assert(new Set(c1['5'].Slope.split(' ')).size === 1 && c1['5'].Saturation === '1', 'SAT: HSV-Gain');
@@ -444,8 +445,8 @@ R.renderProxy = async (_p, _t, o) => {
   const vals = (ids) => ids.map((id) => (pe[id] ? pe[id].f32 : null));
   const gain4 = vals(D.WHEEL.GAIN), gamma4 = vals(D.WHEEL.GAMMA), off3 = vals(D.WHEEL.OFFSET);
   assert(gain4[0] > 1 && new Set(gain4).size === 1, `Gain Y=R=G=B: ${gain4}`);
-  assert(gamma4[0] > 0 && new Set(gamma4).size === 1, `Gamma Y=R=G=B: ${gamma4}`);
-  assert(off3[0] > 0 && new Set(off3).size === 1, `Offset R=G=B: ${off3}`);
+  assert(gamma4.every((v) => v === null), `kein Gamma (EXP linear): ${gamma4}`);
+  assert(off3.every((v) => v === null), `kein Offset (EXP linear): ${off3}`);
   assert(D.WHEEL.LIFT.every((id) => !pe[id]), 'kein Lift');
   assert.strictEqual(items[1].cdl['2'].Slope, 'unberührt', 'keine CDL im EXP, wenn die Wheels gesetzt sind');
   assert(r.items.find((x) => x.id === 'i2').corr.notes.some((n) => /EXP-Wheels: Offset/.test(n)));
@@ -456,7 +457,7 @@ R.renderProxy = async (_p, _t, o) => {
   await service.prepareAnalysis(['i2']);
   const pn = D.nodeParams(D.readClipBody(items[1].gradeXml), 'EXP', D.CT.PRIMARY);
   assert([...D.WHEEL.GAIN, ...D.WHEEL.GAMMA, ...D.WHEEL.OFFSET, D.P.HIGHLIGHTS].every((id) => !pn[id]), 'für die Messung neutral');
-  console.log('✓ Dunkle Szene: EXP-Wheels Offset/Gain/Gamma (alle 4 gleich), kein Lift, keine CDL im EXP, Messung neutral');
+  console.log('✓ Dunkle Szene: EXP-Wheels nur Gain (alle 4 gleich), kein Offset/Lift/Gamma, keine CDL im EXP, Messung neutral');
 
   // Keyframes im Grade → nicht anfassen, Ersatz-LUT
   items[1].gradeXml = fs.readFileSync(path.join(__dirname, 'fixtures', 'drx', 'keyframed-grade.drx'), 'utf8');
@@ -502,6 +503,7 @@ R.renderProxy = async (_p, _t, o) => {
       return d;
     };
     const K_TRUE = (1 / 6) * 0.4; // „echtes“ Resolve: Offset wirkt nur 40 % so stark wie angenommen
+    let SIM_SPACE = 'linear'; // EXP-Node im simulierten Resolve: wie im Blueprint (Linear) – unten auch Log
     const ev = makeItem('i8', 87000, 87100, 'C0099.MP4', { 'Camera Type': 'ILME-FX5' }, [...TREE]);
     ev.gradeXml = makeGradeXml(TREE);
     items.push(ev);
@@ -511,7 +513,7 @@ R.renderProxy = async (_p, _t, o) => {
       grabs++;
       const pe = D.nodeParams(D.readClipBody(ev.gradeXml), 'EXP', D.CT.PRIMARY) || {};
       const val = (id, dflt) => (pe[id] ? pe[id].f32 : dflt);
-      const w = { gain: val(D.WHEEL.GAIN[3], 1), gamma: val(D.WHEEL.GAMMA[3], 0), offset: val(D.WHEEL.OFFSET[0], 0) * K_TRUE };
+      const w = { space: SIM_SPACE, gain: val(D.WHEEL.GAIN[3], 1), gamma: val(D.WHEEL.GAMMA[3], 0), offset: val(D.WHEEL.OFFSET[0], 0) * K_TRUE };
       const src = sceneFrame(), out = new Uint8ClampedArray(src.length);
       for (let i = 0; i < src.length; i += 4) { const o = Math.round(Math.min(1, disp(expMap(di(src[i] / 255), w))) * 255); out[i] = out[i + 1] = out[i + 2] = o; out[i + 3] = 255; }
       return { data: out, w: SW, h: SH };
@@ -521,17 +523,28 @@ R.renderProxy = async (_p, _t, o) => {
     await service.saveMeasurements([{ id: 'i8', m: m0 }]);
     r = await service.applyCorrections();
     const it8 = r.items.find((x) => x.id === 'i8');
-    assert(it8.corr && /Dunkle Szene/.test(it8.corr.notes.join(' ')), `als dunkle Szene erkannt: ${it8.corr && it8.corr.notes}`);
+    assert(it8.corr && /Nachtszene/.test(it8.corr.notes.join(' ')), `als Nachtszene erkannt: ${it8.corr && it8.corr.notes}`);
     const pe = D.nodeParams(D.readClipBody(ev.gradeXml), 'EXP', D.CT.PRIMARY);
     assert(!pe[D.P.HIGHLIGHTS] || pe[D.P.HIGHLIGHTS].f32 < 0, 'Highlights nur nach unten (Leinwand)');
-    assert(it8.scope && grabs >= 2, `Scopes gemessen: ${JSON.stringify(it8.scope)} (${grabs} Stills)`);
+    assert(it8.scope && grabs >= 1, `Scopes gemessen: ${JSON.stringify(it8.scope)} (${grabs} Stills)`);
     const errStops = Math.abs(Math.log2(CM.displayToScene(it8.scope.mid) / CM.displayToScene(it8.scope.want.mid)));
-    assert(errStops < 0.35, `Mitten im Ziel trotz falschem Offset-Modell: ${JSON.stringify(it8.scope)} (${errStops.toFixed(2)} EV daneben)`);
+    assert(errStops < 0.35, `Mitten im Ziel: ${it8.corr.notes.join(" | ")} ${JSON.stringify(it8.scope)} (${errStops.toFixed(2)} EV daneben)`);
     assert(it8.scope.black < 0.06, `Schwarz nicht milchig: ${it8.scope.black}`);
-    assert(it8.corr.notes.some((n) => /^Scopes:/.test(n)), 'Korrektur aus der Messung protokolliert');
+    assert(it8.corr.notes.some((n) => /^Scopes/.test(n)), 'Scope-Prüfung protokolliert');
     const gainSet = D.nodeParams(D.readClipBody(ev.gradeXml), 'EXP', D.CT.PRIMARY)[D.WHEEL.GAIN[3]];
     assert(gainSet && gainSet.f32 > 2, `Gain trägt die Mitten: ${gainSet && gainSet.f32}`);
-    console.log(`✓ Scopes geprüft: dunkle Event-Szene trifft das Ziel (${errStops.toFixed(2)} EV, Schwarz ${it8.scope.black}, Gain ${gainSet.f32.toFixed(2)}, ${grabs} Messungen)`);
+    console.log(`✓ Scopes geprüft (EXP linear): Event-Szene trifft das Nacht-Ziel (${errStops.toFixed(2)} EV, Schwarz ${it8.scope.black}, Gain ${gainSet.f32.toFixed(2)}, ${grabs} Messungen)`);
+    // EXP-Node doch im Log (DI): die Scope-Prüfung misst die echte Wirkung des Gains und trifft trotzdem
+    SIM_SPACE = 'di';
+    s = await service.resetClip('i8'); // AUTO-Werte neutral, damit wirklich neu geschrieben und geprüft wird
+    ev.gradeXml = makeGradeXml(TREE);
+    grabs = 0;
+    await service.saveMeasurements([{ id: 'i8', m: m0 }]);
+    r = await service.applyCorrections();
+    const it8b = r.items.find((x) => x.id === 'i8');
+    const err2 = Math.abs(Math.log2(CM.displayToScene(it8b.scope.mid) / CM.displayToScene(it8b.scope.want.mid)));
+    assert(grabs >= 2 && err2 < 0.35, `Log-Node (${grabs} Messungen): ${JSON.stringify(it8b.scope)} ${it8b.corr.notes.join(' | ')}`);
+    console.log(`✓ Scopes geprüft (EXP doch im Log): trifft trotzdem (${err2.toFixed(2)} EV, ${grabs} Messungen)`);
     service.setImageDecoder(null);
   }
   console.log('\nAlle Ablauftests bestanden.');
