@@ -332,7 +332,8 @@ function computeCorrections(clips, s) {
     // Zielwerte für Schwarz- und Weißpunkt
     const shS = shifted(p02, dm);
     let tS = shS;
-    if (shS > 0.075) { tS = Math.max(0.05, T.blackTarget + 0.015); notes.push('flaches Bild – Tiefen abgesenkt'); }
+    // Schwarz über dem Schwarzpunkt (+1.5 %) → zurück auf den Schwarzpunkt; darunter bleibt die natürliche Tiefe
+    if (shS > T.blackTarget + 0.015) { tS = T.blackTarget + 0.005; notes.push('Schwarz auf den Schwarzpunkt'); }
     else if (shS < 0.015) { tS = 0.025; notes.push('abgesoffene Tiefen angehoben'); }
     const ds = CM.clamp(stopsOf(tS) - stopsOf(p02), dm - mode.maxCrush, dm + mode.maxLift);
     const shH = shifted(p98, dm);
@@ -386,6 +387,14 @@ function computeCorrections(clips, s) {
       sh99 = dispOf(diOf(subjHi) * d.gain + d.offset);
       con = { slope: 1, offset: 0, power: 1, pivot: expMap(x0[1], exp) };
       notes.push(`Dunkle Szene: +${need.toFixed(1)} EV – Offset ${(exp.offset / S).toFixed(2)} EV (Schwarz), Gain ${exp.gain.toFixed(2)}, Gamma ${(exp.gamma * 4).toFixed(3)} – Lift unverändert`);
+    } else if (exp.space === 'linear') {
+      // Anker nach dem EXP-Gain im Linear-Node (exakt, nicht als Offset im Log genähert – im Schatten ein großer Unterschied)
+      const ax = expMap(x0[0], exp);
+      const am = CM.clamp(expMap(x0[1], exp), ax + 0.04, 0.95);
+      const ah = Math.max(expMap(x0[2], exp), am + 0.04);
+      const ysL = CM.clamp(CM.lerp(ax, diOf(tS), k), 0.01, am - 0.02);
+      const yhL = CM.clamp(CM.lerp(ah, diOf(tH), k), am + 0.02, 0.98);
+      con = fitContrast(ax, am, ah, ysL, yhL, s.contrastMode !== 'fit', mode, pivot);
     } else {
       con = fitContrast(xs, xm, xh, ys, yh, s.contrastMode !== 'fit', mode, pivot);
     }
@@ -463,7 +472,7 @@ function computeCorrections(clips, s) {
       // die Prüfung korrigiert nur, wo Resolve anders reagiert als das Modell, nicht die Absicht
       scopeWant: {
         mid: +dispOf(Math.pow(Math.max(con.slope * expMap(x0[1], exp) + con.offset, 0), con.power)).toFixed(4),
-        black: T.blackTarget,
+        black: +dispOf(Math.pow(Math.max(con.slope * expMap(x0[0], exp) + con.offset, 0), con.power)).toFixed(4),
       },
       expSpace: space, pivot: con.pivot,
       // EXP als Wheels: Offset (DI-Signal), Gain und Gamma (gespeichert) – alle Kanäle gleich
